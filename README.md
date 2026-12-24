@@ -8,6 +8,7 @@
     <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/UI-PySide6-41CD52?style=flat-square" alt="UI: PySide6" />
     <img src="https://img.shields.io/badge/tests-42%20passed-2EA44F?style=flat-square" alt="Tests: 42 passed" />
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
   </p>
 
   <p>
@@ -157,7 +158,9 @@ This project was built with AI coding assistance for drafting, refactoring, and 
 
 ## License
 
-See the [`LICENSE`](LICENSE) file for details.
+This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [`LICENSE`](LICENSE) file for details.
+
+Third-party dependencies remain under their own licenses, including **PySide6/Qt** (LGPLv3 / GPLv2 / GPLv3), **pystray** (LGPLv3), and **pywin32** (primarily PSF-2.0; see upstream license notices for subpackages such as `adodbapi` and `mapi_stub_library`).
 
 ## Disclaimer
 
