@@ -20,9 +20,9 @@
   </p>
 </div>
 
-<!-- Optional: add a screenshot once captured
 <p align="center">
-  <img src="docs/preview.png" alt="Anti-AFK interface preview" width="760" />
+  <img width="775" height="412" alt="Screenshot 2026-12-24 161421" src="https://github.com/user-attachments/assets/a721de6c-5cf7-40c4-b7c2-9a787a890ceb" />
+
 </p>
 -->
 
