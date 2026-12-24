@@ -69,7 +69,7 @@
 ### Run from Source
 
 ```powershell
-git clone [https://github.com/zyoleina/Anti-AFK.git](https://github.com/zyoleina/Anti-AFK.git)
+git clone https://github.com/zyoleina/Anti-AFK.git
 cd Anti-AFK
 python -m venv .venv
 .venv\Scripts\activate
