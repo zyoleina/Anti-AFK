@@ -24,7 +24,6 @@
   <img width="775" height="412" alt="Screenshot 2026-12-24 161421" src="https://github.com/user-attachments/assets/a721de6c-5cf7-40c4-b7c2-9a787a890ceb" />
 
 </p>
--->
 
 ## Design Principles
 
@@ -66,6 +65,13 @@
 - **Python:** 3.10+ (when running from source or building)
 
 ## Getting Started
+
+### Download (Windows)
+
+Download `RobloxAntiAFK.exe` from [**Releases**](https://github.com/zyoleina/Anti-AFK/releases/latest) (or [direct download](https://github.com/zyoleina/Anti-AFK/releases/latest/download/RobloxAntiAFK.exe)).
+
+- Keep your existing `config.json` in the same folder when updating.
+- Optional: verify the SHA256 checksum from the release notes using `Get-FileHash .\RobloxAntiAFK.exe` in PowerShell.
 
 ### Run from Source
 
