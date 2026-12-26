@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="Platform: Windows 10/11" />
     <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/UI-PySide6-41CD52?style=flat-square" alt="UI: PySide6" />
-    <img src="https://img.shields.io/badge/tests-42%20passed-2EA44F?style=flat-square" alt="Tests: 42 passed" />
+    <img src="https://img.shields.io/badge/tests-<TEST_COUNT>%20passed-2EA44F?style=flat-square" alt="Tests: 54 passed" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
   </p>
 
@@ -22,7 +22,6 @@
 
 <p align="center">
   <img width="775" height="412" alt="Screenshot 2026-12-24 161421" src="https://github.com/user-attachments/assets/a721de6c-5cf7-40c4-b7c2-9a787a890ceb" />
-
 </p>
 
 ## Design Principles
@@ -45,16 +44,16 @@
 
 - Custom frameless title bar (`Pin`, `Minimize`, `Close`) with multi-resolution `assets/icon.ico` (7 RGBA frames from `16×16` to `256×256`) applied via `QApplication`, `WM_SETICON` (`ICON_SMALL` / `ICON_BIG`), persistent `HICON` handles, and `pystray` system tray icon.
 - **Mini Floating Overlay** combines `Qt.WindowDoesNotAcceptFocus`, `WS_EX_NOACTIVATE`, and `WM_MOUSEACTIVATE → MA_NOACTIVATE`, with multi-monitor clamping to `availableGeometry()` during `Follow Cursor`, drag, and corner snap.
-- Atomic **Global Hotkey** swapping validates replacement bindings before unregistering the active hotkey and rolls back automatically if `RegisterHotKey` fails.
+- **Global Hotkey** swapping unregisters the active binding when applying a replacement and attempts to roll back to the previous hotkey if `RegisterHotKey` fails.
 
 ## Security & Reliability
 
 - **Synthetic input transparency:** `SendInput()` events are still flagged by Windows (`LLKHF_INJECTED` / `LLMHF_INJECTED`). Avoiding memory tampering does not guarantee zero risk across every experience.
-- **CPU Limiter (fail-closed Job Objects):** Uses a single reusable Job Object handle bound to `(pid, creation_time)` via `GetProcessTimes` and verifies executable basename (`QueryFullProcessImageNameW`) before assigning. Never sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Resets via `ControlFlags = 0` with fallback to `CpuRate = 10000` (`100%`), treats failed `QueryInformationJobObject` checks as errors, and never falsely reports `Status: Off`. Extreme caps can cause stutter or disconnects.
+- **CPU Limiter (fail-closed Job Objects):** Uses a single reusable Job Object handle bound to `(pid, creation_time)` via `GetProcessTimes` and verifies executable basename (`QueryFullProcessImageNameW`) before assigning. Never sets `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Resets via `ControlFlags = 0` with fallback to `CpuRate = 10000` (`100%`), treats failed `QueryInformationJobObject` checks as errors, never falsely reports `Status: Off`, and re-applies the active preset once per new target PID after a Roblox restart without spamming logs on failure. Extreme caps can cause stutter or disconnects.
 - **RAM Cleaner:** Verifies executable image name directly on the opened process handle before calling `EmptyWorkingSet`, closing handles in `try/finally`. Working-set trimming moves pages to standby/pagefile; reported memory usage will naturally rise again.
 - **XML FPS Capper:** Enforces a `5 MB` cap and validates XML structure *before* creating an atomic `.bak` backup (`temp + fsync + os.replace`). Warns if `RobloxPlayerBeta.exe` is running, since Roblox overwrites `GlobalBasicSettings_13.xml` on exit; changes apply after restarting Roblox.
-- **Macro hardening:** Rejects `.`, `..`, trailing dots, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), enforces `macros/` path containment, caps file size at `256 KB` (`262,144` bytes) and `500` steps, rejects `bool`/`NaN`/`inf` values, records keyboard steps only while Roblox is focused, and serializes runs via a shared input lock with `AntiAfkEngine`.
-- **Auto-Reconnect URL validation:** Strictly parses with `urlparse`/`parse_qs`, blocking whitespace, control chars, userinfo, custom ports, fragments, and path traversal. Allows only official formats (`https://www.roblox.com/games/<id>[/<slug>]`, `https://www.roblox.com/games/start?placeId=...`, `roblox://placeId=<id>`, and `roblox://experiences/start?placeId=<id>` with validated optional `gameInstanceId`, `launchData`, and `linkCode`).
+- **Macro hardening:** Rejects `.`, `..`, trailing dots, and Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`), enforces `macros/` path containment, caps file size at `256 KB` (`262,144` bytes) and `500` steps (during recording, manual adds, save, load, and playback), rejects `bool`/`NaN`/`inf` values, records keyboard and mouse click steps only while Roblox is focused, checks target focus per step during playback (releasing held keys on focus loss when a target window is supplied), and serializes runs via a shared input lock with `AntiAfkEngine`.
+- **Auto-Reconnect URL validation:** Strictly parses with `urlparse`/`parse_qs`, blocking whitespace, control chars, userinfo, custom ports, fragments, and path traversal. Allows only official formats (`https://www.roblox.com/games/<id>[/<slug>]`, `https://www.roblox.com/games/start?placeId=...`, `roblox://placeId=<id>`, and `roblox://experiences/start?placeId=<id>` with validated optional `gameInstanceId`, `launchData`, and `linkCode`). Starting with an invalid reconnect URL aborts (or rolls back cleanly) instead of silently running without reconnect, and delayed reconnect macro triggers re-check running state and trigger mode before executing.
 - **Discord Webhooks:** Restricts hosts to `discord.com`, `discordapp.com`, `canary.discord.com`, and `ptb.discord.com`, enforces `/api[/vN]/webhooks/<id>/<token>` (optional `wait` and numeric `thread_id` query params only), uses `ssl.create_default_context()` with redirects disabled, backs off on HTTP `429` using capped `Retry-After`, truncates embeds (`title <= 256`, `description <= 2000`, combined `<= 6000`), and never writes full URLs to logs.
 - **User-Safe & Shutdown:** Guards `GetLastInputInfo` math against small negative 32-bit tick skew, marks synthetic input during `release_all_keys()`, and stops/joins worker and macro threads *before* releasing keys, closing the CPU limiter, and restoring hidden windows.
 - **Crash recovery for `Hide Game`:** Registers a best-effort `atexit` restore hook, scans for orphaned hidden `RobloxPlayerBeta.exe` windows on startup, and provides a manual **Recover** button in `System` if the app was force-killed.
@@ -101,11 +100,11 @@ Output binary: `dist\RobloxAntiAFK.exe` (keep your existing `dist\config.json` i
 python -m unittest discover -s tests -v
 ```
 
-Latest verified suite: **42 / 42 passing** on Python `3.14.4`.
+Latest verified suite: **<TEST_COUNT> / <TEST_COUNT> passing** on Python `3.14.4`.
 
 ## Configuration & Privacy
 
-- When frozen, `config.json` is stored next to `RobloxAntiAFK.exe` and saved atomically (`temp + fsync + os.replace`). Corrupted or rejected configs are backed up to `config.json.bak` before resetting to defaults.
+- When frozen, `config.json` is stored next to `RobloxAntiAFK.exe` and saved atomically (`temp + fsync + os.replace`). Invalid in-progress UI edits are skipped from saving (with a warning logged) so they do not wipe existing settings; corrupted or rejected files loaded from disk are backed up to `config.json.bak` before resetting to defaults.
 - `config.json`, `macros/`, `*.bak`, `*.log`, `dist/`, and `build/` are ignored by `.gitignore`.
 - **Do not share `config.json` publicly** — `webhook_url` is stored in plaintext locally, even though it is masked in the UI and excluded from logs.
 
@@ -114,21 +113,23 @@ Latest verified suite: **42 / 42 passing** on Python `3.14.4`.
 ```text
 Anti-AFK/
 ├── app/
+│   ├── __init__.py         # Package metadata & __version__
 │   ├── config.py           # AppConfig schema, validation & atomic config persistence
 │   ├── engine.py           # Keep-alive worker loop & shared input lock
 │   ├── macros.py           # Hardened JSON macro store, player & focus-aware recorder
 │   ├── process_tools.py    # CPU limiter, RAM cleaner, UserSafeTracker & visibility ctrl
 │   ├── reconnect.py        # Strict Roblox URL parser & hide-aware reconnect monitor
 │   ├── roblox_settings.py  # Atomic GlobalBasicSettings_13.xml FPS cap reader/writer
+│   ├── theme.py            # Dark palette & DWM backdrop/title-bar styling
 │   ├── tray.py             # System tray integration (pystray)
 │   ├── ui.py               # PySide6 main window, 5 tabs & MiniOverlayWindow
 │   ├── webhooks.py         # Hardened Discord webhook client & embed builder
-│   └── win32_utils.py      # Win32 helpers, atomic hotkeys & persistent HICON handles
+│   └── win32_utils.py      # Win32 helpers, global hotkeys & persistent HICON handles
 ├── assets/
 │   ├── icon.ico            # Multi-size Windows icon (16×16 to 256×256)
 │   └── icon.png            # Source icon graphic
 ├── tests/
-│   └── test_anti_afk.py    # 42 mocked unit tests
+│   └── test_anti_afk.py    # <TEST_COUNT> mocked unit tests
 ├── .gitignore
 ├── LICENSE
 ├── main.py                 # Application entry point
@@ -160,13 +161,13 @@ Issues and pull requests are welcome. Before opening a PR:
 
 ## Development Note
 
-This project was built with AI coding assistance for drafting, refactoring, and static audit passes. Architecture decisions, safety boundaries, unit test verification (`42 / 42` passing), and release builds were directed, reviewed, and tested manually.
+This project was built with AI coding assistance for drafting, refactoring, and static audit passes. Architecture decisions, safety boundaries, unit test verification (`<TEST_COUNT> / <TEST_COUNT>` passing), and release builds were directed, reviewed, and tested manually.
 
 ## License
 
 This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see the [`LICENSE`](LICENSE) file for details.
 
-Third-party dependencies remain under their own licenses, including **PySide6/Qt** (LGPLv3 / GPLv2 / GPLv3), **pystray** (LGPLv3), and **pywin32** (primarily PSF-2.0; see upstream license notices for subpackages such as `adodbapi` and `mapi_stub_library`).
+Third-party runtime dependencies remain under their own licenses: **PySide6 / Qt** (LGPLv3 / GPLv2 / GPLv3, or commercial), **PySideSix-Frameless-Window** (LGPLv3), **pystray** (LGPL-3.0-or-later), **Pillow** (MIT-CMU), and **pydirectinput-rgx** (MIT).
 
 ## Disclaimer
 
