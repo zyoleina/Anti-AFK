@@ -291,11 +291,19 @@ class AppConfig:
             if self.target_mode == "title" and not self.target_title.strip():
                 errors.append("Target window title cannot be empty when focus check is enabled.")
 
-        # Hotkey validation
-        hotkey_clean = self.hotkey.strip() if isinstance(self.hotkey, str) else ""
-        if hotkey_clean and hotkey_validator is not None:
-            if not hotkey_validator(hotkey_clean):
-                errors.append(f"Invalid global hotkey: '{hotkey_clean}'.")
+        # Hotkey validation (global, hide-window, and macro-record)
+        for field_val, label in (
+            (self.hotkey, "global hotkey"),
+            (self.hide_window_hotkey, "hide-window hotkey"),
+            (self.macro_record_hotkey, "macro record hotkey"),
+        ):
+            if not isinstance(field_val, str):
+                errors.append(f"Invalid {label}: must be a string.")
+                continue
+            hotkey_clean = field_val.strip()
+            if hotkey_clean and hotkey_validator is not None:
+                if not hotkey_validator(hotkey_clean):
+                    errors.append(f"Invalid {label}: '{hotkey_clean}'.")
 
         # Appearance validation
         if self.backdrop_style not in BACKDROP_STYLES:
@@ -315,7 +323,7 @@ class AppConfig:
                 f"Frost tint opacity must be between {MIN_FROST_TINT:.2f} and {MAX_FROST_TINT:.2f}."
             )
 
-        # v3.0 validations
+        # Extended feature validations
         if self.overlay_position not in OVERLAY_POSITIONS:
             errors.append(f"Invalid overlay position: '{self.overlay_position}'.")
         if (

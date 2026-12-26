@@ -338,7 +338,7 @@ class WebhookNotifier:
             url,
             "test",
             "Test Alert",
-            "Discord webhook connection from Roblox Anti-AFK v3.0 is working.",
+            f"Discord webhook connection from Roblox Anti-AFK v{__version__} is working.",
             on_done=on_done,
         )
 

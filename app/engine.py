@@ -682,7 +682,8 @@ class AntiAfkEngine:
             self._log(msg, level="error")
             return False, msg
         finally:
-            self.release_all_keys()
+            with self._input_lock:
+                self.release_all_keys()
             if restore_hwnd is not None:
                 self._restore_previous_window(restore_hwnd)
 

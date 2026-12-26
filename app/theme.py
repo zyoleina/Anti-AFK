@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import byref, c_int
+from ctypes import byref, c_int, wintypes
 from dataclasses import dataclass
 import sys
 from typing import Any, Optional
@@ -100,6 +100,13 @@ def compute_paint_rgba(applied_style: str, frost_opacity: float) -> tuple[int, i
     return (*BASE_FROST_RGB, a_byte)
 
 
+def _prepare_dwm_set_window_attribute(dwmapi: Any) -> Any:
+    fn = dwmapi.DwmSetWindowAttribute
+    fn.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+    fn.restype = ctypes.c_long
+    return fn
+
+
 def set_dwm_dark_mode(hwnd: int, dwmapi_mod: Any = None) -> bool:
     """Force Windows 10/11 DWMWA_USE_IMMERSIVE_DARK_MODE = 1 so Light Mode never bleeds in."""
     if not hwnd:
@@ -110,12 +117,13 @@ def set_dwm_dark_mode(hwnd: int, dwmapi_mod: Any = None) -> bool:
             if sys.platform != "win32":
                 return False
             dwmapi = ctypes.WinDLL("dwmapi")
+        fn = _prepare_dwm_set_window_attribute(dwmapi)
         value = c_int(1)
-        dwmapi.DwmSetWindowAttribute(
-            c_int(int(hwnd)),
-            ctypes.c_uint(DWMWA_USE_IMMERSIVE_DARK_MODE),
+        fn(
+            wintypes.HWND(int(hwnd)),
+            wintypes.DWORD(DWMWA_USE_IMMERSIVE_DARK_MODE),
             byref(value),
-            ctypes.c_uint(ctypes.sizeof(value)),
+            wintypes.DWORD(ctypes.sizeof(value)),
         )
         return True
     except Exception:
@@ -132,12 +140,13 @@ def _reset_system_backdrop_type(hwnd: int, dwmapi_mod: Any = None) -> None:
             if sys.platform != "win32":
                 return
             dwmapi = ctypes.WinDLL("dwmapi")
+        fn = _prepare_dwm_set_window_attribute(dwmapi)
         value = c_int(DWMSBT_NONE)
-        dwmapi.DwmSetWindowAttribute(
-            c_int(int(hwnd)),
-            ctypes.c_uint(DWMWA_SYSTEMBACKDROP_TYPE),
+        fn(
+            wintypes.HWND(int(hwnd)),
+            wintypes.DWORD(DWMWA_SYSTEMBACKDROP_TYPE),
             byref(value),
-            ctypes.c_uint(ctypes.sizeof(value)),
+            wintypes.DWORD(ctypes.sizeof(value)),
         )
     except Exception:
         pass

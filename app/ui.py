@@ -1,7 +1,8 @@
-"""Minimalist, frosted-glass PySide6 + PySideSix-Frameless-Window UI for Roblox Anti-AFK v3.0."""
+"""Minimalist, frosted-glass PySide6 + PySideSix-Frameless-Window UI for Roblox Anti-AFK."""
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import threading
 from typing import Callable, Optional
@@ -73,10 +74,12 @@ from app.engine import (
     StatsEvent,
 )
 from app.macros import (
+    MAX_MACRO_STEPS,
     MacroDefinition,
     MacroPlayer,
     MacroRecorder,
     MacroStep,
+    VALID_MOUSE_BUTTONS,
     delete_macro,
     export_macro,
     import_macro,
@@ -689,10 +692,10 @@ class _QtEventBridge(QObject):
 
 
 # ----------------------------------------------------------------------
-# Main Frameless Frosted-Glass Application Window (v3.0)
+# Main Frameless Frosted-Glass Application Window
 # ----------------------------------------------------------------------
 class AntiAfkWindow(_BaseFramelessWindow):
-    """Wide landscape frosted-glass single-window Roblox Anti-AFK instrument (v3.0)."""
+    """Wide landscape frosted-glass single-window Roblox Anti-AFK instrument."""
 
     DEFAULT_WIDTH = 620
     DEFAULT_HEIGHT = 330
@@ -727,6 +730,11 @@ class AntiAfkWindow(_BaseFramelessWindow):
         self._shutdown_done = False
         self._shutdown_lock = threading.Lock()
         self._suppress_autosave = False
+        self._invalid_config_warned = False
+        self._cpu_armed = False
+        self._cpu_failed_pid: Optional[int] = None
+        self._session_webhook_started = False
+        self._suppress_idle_visual_on_rollback = False
         self._log_expanded = False
         self._tab_saved_height: Optional[int] = None
         self._applied_backdrop = "Solid Dark"
@@ -779,6 +787,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
         self._macro_recorder = MacroRecorder(
             target_hwnd_getter=self._get_current_target_hwnd,
             on_finished=lambda steps: self._dispatch_to_ui(lambda s=steps: self._on_macro_recorded(s)),
+            on_step_limit=lambda m: self._dispatch_to_ui(lambda msg=m: self._append_log(msg)),
         )
         self._cpu_limiter = CpuLimiter()
         self._visibility_ctrl = WindowVisibilityController()
@@ -2199,11 +2208,30 @@ class AntiAfkWindow(_BaseFramelessWindow):
         if not self._closing:
             self._save_timer.start()
 
+    def _save_config_if_valid(
+        self, cfg: Optional[AppConfig] = None, *, log_warning: bool = True
+    ) -> bool:
+        """Validate config before persisting so invalid edits never overwrite a valid config.json."""
+        target_cfg = cfg if cfg is not None else self._config
+        errors = target_cfg.validate(hotkey_validator=win32_utils.is_valid_hotkey)
+        if errors:
+            if log_warning and not self._invalid_config_warned:
+                self._invalid_config_warned = True
+                self._append_log(
+                    f"Skipped saving config.json (invalid settings: {errors[0]})."
+                )
+            return False
+        self._invalid_config_warned = False
+        if not save_config(target_cfg, self._config_path):
+            if log_warning:
+                self._append_log("Warning: could not write config.json.")
+            return False
+        return True
+
     def _flush_save(self) -> None:
         if self._closing:
             return
-        if not save_config(self._config, self._config_path):
-            self._append_log("Warning: could not write config.json.")
+        self._save_config_if_valid(self._config, log_warning=True)
 
     def _update_run_summary(self, cfg: AppConfig) -> None:
         target = cfg.target_process if cfg.target_mode == "process" else cfg.target_title
@@ -2287,14 +2315,19 @@ class AntiAfkWindow(_BaseFramelessWindow):
     def _poll_target_ram(self) -> None:
         if self._closing:
             return
+        if not self._visibility_ctrl.is_hidden and self.hide_toggle_btn.text() != "Hide Game":
+            self.hide_toggle_btn.setText("Hide Game")
+
         if self._cpu_limiter.reap_if_exited():
+            self._cpu_failed_pid = None
             self._highlight_cpu_preset(self._config.cpu_limit_percent)
-            if self._config.cpu_limit_percent > 0:
+            if self._cpu_armed and self._config.cpu_limit_percent > 0:
                 self._set_cpu_status(
                     f"Armed: {self._config.cpu_limit_percent}% — waiting for target process"
                 )
             else:
                 self._set_cpu_status("Status: Off")
+
         info = self._get_current_target_info()
         if info is not None and info.working_set_mb > 0:
             self._last_ram_mb = info.working_set_mb
@@ -2306,6 +2339,31 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._last_ram_mb = None
             self.ram_status_label.setText("Target Working Set: Not running")
             self._mini_overlay.set_ram_mb(None)
+
+        if info is None:
+            self._cpu_failed_pid = None
+        elif (
+            self._cpu_armed
+            and self._config.cpu_limit_percent > 0
+            and self._cpu_limiter.active_percent == 0
+            and self._cpu_failed_pid != info.pid
+        ):
+            expected_proc = info.process_name or (
+                self._config.target_process if self._config.target_mode == "process" else None
+            )
+            res = self._cpu_limiter.apply_limit(
+                info.pid, self._config.cpu_limit_percent, expected_process_name=expected_proc
+            )
+            if res.ok:
+                self._cpu_failed_pid = None
+                self._highlight_cpu_preset(self._config.cpu_limit_percent)
+                self._set_cpu_status(res.message, is_error=False)
+            else:
+                self._cpu_failed_pid = info.pid
+                self._highlight_cpu_preset(self._cpu_limiter.active_percent)
+                self._set_cpu_status(res.message, is_error=True)
+            self._append_log(res.message)
+
         self._render_stats_line()
 
     # ------------------------------------------------------------------
@@ -2427,6 +2485,10 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._on_config_edited()
 
     def _add_macro_step(self) -> None:
+        if len(self._editing_macro.steps) >= MAX_MACRO_STEPS:
+            self._append_log(f"Macro step limit reached ({MAX_MACRO_STEPS} max).")
+            return
+
         stype = self.step_type_combo.currentText()
         arg = self.step_arg_edit.text().strip()
         dur_raw = self.step_dur_edit.text().strip() or "0.10"
@@ -2435,26 +2497,57 @@ class AntiAfkWindow(_BaseFramelessWindow):
         except ValueError:
             self._append_log("Macro step duration must be numeric.")
             return
+        if isinstance(dur, bool) or not math.isfinite(dur):
+            self._append_log("Macro step duration must be a finite number.")
+            return
 
         try:
             if stype in ("key_press", "key_hold"):
                 if not arg or not is_valid_key_name(arg):
                     self._append_log(f"Invalid macro key: '{arg}'.")
                     return
-                step = MacroStep(type=stype, key=arg.lower(), duration=max(0.01, min(30.0, dur)))
+                if not (0.01 <= dur <= 30.0):
+                    self._append_log("Macro key duration must be between 0.01s and 30.0s.")
+                    return
+                step = MacroStep(type=stype, key=arg.lower(), duration=dur)
             elif stype in ("mouse_click", "mouse_move"):
                 parts = [p.strip() for p in arg.split(",")]
                 if len(parts) < 2:
                     self._append_log("Enter relative coords as 'x,y' (or 'right,x,y' for click).")
                     return
                 if stype == "mouse_click" and len(parts) == 3:
-                    step = MacroStep(type=stype, button=parts[0].lower(), rel_x=int(parts[1]), rel_y=int(parts[2]))
+                    button = parts[0].lower()
+                    if button not in VALID_MOUSE_BUTTONS:
+                        self._append_log(
+                            f"Invalid mouse button '{button}' (use left, right, or middle)."
+                        )
+                        return
+                    rel_x = int(parts[1])
+                    rel_y = int(parts[2])
+                elif len(parts) == 2:
+                    button = "left"
+                    rel_x = int(parts[0])
+                    rel_y = int(parts[1])
                 else:
-                    step = MacroStep(type=stype, button="left", rel_x=int(parts[0]), rel_y=int(parts[1]))
+                    self._append_log("Enter relative coords as 'x,y' (or 'right,x,y' for click).")
+                    return
+                if isinstance(rel_x, bool) or isinstance(rel_y, bool) or rel_x < 0 or rel_y < 0:
+                    self._append_log("Macro coordinates must be non-negative integers.")
+                    return
+                step = MacroStep(type=stype, button=button, rel_x=rel_x, rel_y=rel_y)
             elif stype == "scroll":
-                step = MacroStep(type="scroll", clicks=int(arg or "1"))
+                clicks = int(arg or "1")
+                if isinstance(clicks, bool) or clicks == 0 or not (-50 <= clicks <= 50):
+                    self._append_log("Macro scroll clicks must be a non-zero integer from -50 to 50.")
+                    return
+                step = MacroStep(type="scroll", clicks=clicks)
             else:
-                step = MacroStep(type="delay", seconds=max(0.01, min(300.0, float(arg or dur))))
+                secs_raw = arg or dur_raw
+                secs = float(secs_raw)
+                if isinstance(secs, bool) or not math.isfinite(secs) or not (0.01 <= secs <= 300.0):
+                    self._append_log("Macro delay must be a finite number between 0.01s and 300.0s.")
+                    return
+                step = MacroStep(type="delay", seconds=secs)
         except ValueError as exc:
             self._append_log(f"Invalid macro step value: {exc}")
             return
@@ -2576,6 +2669,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
         thread_name: str,
         *,
         on_done: Optional[Callable[[bool, str], None]] = None,
+        auto_focus: bool = False,
     ) -> bool:
         """Single-flight async macro runner with per-run cancel event and tracked thread."""
         if self._closing:
@@ -2597,11 +2691,23 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._active_macro_cancel = cancel_ev
 
             def _worker() -> None:
+                prev_hwnd: Optional[int] = None
                 try:
+                    if auto_focus and hwnd:
+                        fg = win32_utils.get_foreground_hwnd()
+                        if fg and fg != hwnd:
+                            if win32_utils.focus_window(hwnd):
+                                prev_hwnd = fg
+                                cancel_ev.wait(timeout=0.08)
                     ok, msg = self._macro_player.run_sync(
                         macro_copy, cancel_ev, target_hwnd=hwnd
                     )
                 finally:
+                    if prev_hwnd:
+                        try:
+                            win32_utils.focus_window(prev_hwnd)
+                        except Exception:
+                            pass
                     with self._macro_run_lock:
                         if self._active_macro_cancel is cancel_ev:
                             self._active_macro_cancel = None
@@ -2652,6 +2758,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
             macro_copy,
             "AntiAFK-MacroTest",
             on_done=self._on_macro_test_done,
+            auto_focus=self._config.auto_focus_target,
         )
         if not started:
             self.macro_test_btn.setEnabled(True)
@@ -2751,10 +2858,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
         return True
 
     def _select_cpu_limit(self, percent: int) -> None:
+        self._cpu_failed_pid = None
         if percent == 0:
+            self._cpu_armed = False
             self._reset_cpu_limiter_ui(clear_config=True, log_result=True)
             return
 
+        self._cpu_armed = True
         info = self._get_current_target_info()
         if info is None:
             self._config.cpu_limit_percent = percent
@@ -2771,11 +2881,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
             info.pid, percent, expected_process_name=expected_proc
         )
         if res.ok:
+            self._cpu_failed_pid = None
             self._config.cpu_limit_percent = percent
             self._highlight_cpu_preset(percent)
             self._schedule_autosave()
             self._set_cpu_status(res.message, is_error=False)
         else:
+            self._cpu_failed_pid = info.pid
             self._highlight_cpu_preset(self._cpu_limiter.active_percent)
             self._set_cpu_status(res.message, is_error=True)
         self._append_log(res.message)
@@ -2841,11 +2953,11 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 self._append_log("Hid target Roblox window safely (auto-restores on quit).")
 
     def _recover_hidden_target_windows(self) -> None:
-        restored = 0
         if self._visibility_ctrl.restore_if_hidden():
-            restored += 1
             self.hide_toggle_btn.setText("Hide Game")
-        restored += restore_orphaned_hidden_windows(
+            self._append_log("Recovered 1 hidden target window(s).")
+            return
+        restored = restore_orphaned_hidden_windows(
             self._config.target_mode,
             self._config.target_process,
             self._config.target_title,
@@ -2919,12 +3031,21 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 self._config.webhook_url, "reconnect", "Reconnect Triggered", f"Reason: {reason}"
             )
         if self._config.macro_trigger_mode == "Reconnect" and self._config.active_macro_name:
-            macro = self._macros_map.get(self._config.active_macro_name)
-            if macro is not None:
-                QTimer.singleShot(8000, lambda m=macro: self._run_delayed_reconnect_macro(m))
+            macro_name = self._config.active_macro_name
+            if self._snapshot_macro(macro_name) is not None:
+                QTimer.singleShot(
+                    8000, lambda name=macro_name: self._run_delayed_reconnect_macro(name)
+                )
 
-    def _run_delayed_reconnect_macro(self, macro: MacroDefinition) -> None:
+    def _run_delayed_reconnect_macro(self, macro_name: str) -> None:
         if self._closing or not self._engine.is_running:
+            return
+        if self._config.macro_trigger_mode != "Reconnect":
+            return
+        if self._config.active_macro_name != macro_name:
+            return
+        macro = self._snapshot_macro(macro_name)
+        if macro is None or not macro.steps:
             return
 
         def _on_done(ok: bool, msg: str) -> None:
@@ -3146,6 +3267,8 @@ class AntiAfkWindow(_BaseFramelessWindow):
         if self._engine.is_running:
             self._append_log("Stop Anti-AFK before resetting defaults.")
             return
+        self._cpu_armed = False
+        self._cpu_failed_pid = None
         self._reset_cpu_limiter_ui(clear_config=True, log_result=False)
         self._config = AppConfig()
         self._populate_from_config(self._config)
@@ -3167,6 +3290,8 @@ class AntiAfkWindow(_BaseFramelessWindow):
         if self._engine.is_running:
             self.toggle_btn.setEnabled(False)
             self.toggle_btn_text.setText("Stopping...")
+            self._cpu_armed = False
+            self._cpu_failed_pid = None
             self._cancel_active_macro(wait=False)
             self._reconnect.stop()
             if self._cpu_limiter.active_percent > 0:
@@ -3181,14 +3306,26 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._append_log(f"Validation error: {exc}")
             return
 
+        if cfg.reconnect_enabled and not is_valid_reconnect_url(cfg.reconnect_url):
+            err_msg = "Reconnect URL must be a valid Roblox game or deeplink URL."
+            self._set_status_visual(EngineState.ERROR, err_msg)
+            self._append_log(f"Validation error: {err_msg}")
+            return
+
         with self._state_snapshot_lock:
             self._config = cfg
         self._update_run_summary(cfg)
-        save_config(self._config, self._config_path)
+        self._save_config_if_valid(self._config, log_warning=False)
+        self._session_webhook_started = False
+        self._suppress_idle_visual_on_rollback = False
         self._set_controls_locked(True)
+        engine_started = False
         try:
             self._engine.start(cfg)
+            engine_started = True
             if cfg.cpu_limit_percent > 0:
+                self._cpu_armed = True
+                self._cpu_failed_pid = None
                 info = self._get_current_target_info()
                 if info is not None:
                     expected_proc = info.process_name or (
@@ -3199,8 +3336,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     )
                     self._set_cpu_status(res.message, is_error=not res.ok)
                     if not res.ok:
+                        self._cpu_failed_pid = info.pid
                         self._highlight_cpu_preset(self._cpu_limiter.active_percent)
                     self._append_log(res.message)
+                else:
+                    self._set_cpu_status(
+                        f"Armed: {cfg.cpu_limit_percent}% — waiting for target process"
+                    )
             if cfg.reconnect_enabled:
                 rc_ok, rc_msg = self._reconnect.start(
                     ReconnectConfig(
@@ -3216,8 +3358,11 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     )
                 )
                 self._append_log(rc_msg)
+                if not rc_ok:
+                    raise RuntimeError(rc_msg)
             self._sync_background_timers()
             if cfg.webhook_session:
+                self._session_webhook_started = True
                 self._webhooks.notify(
                     cfg.webhook_url,
                     "session",
@@ -3225,7 +3370,11 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     f"Target: `{cfg.target_process if cfg.target_mode == 'process' else cfg.target_title}`",
                 )
         except Exception as exc:
-            # Roll back partial start cleanly so engine & reconnect never stay active behind unlocked UI
+            # Roll back partial start cleanly without overwriting ERROR or firing a spurious Stopped webhook
+            self._suppress_idle_visual_on_rollback = engine_started
+            self._session_webhook_started = False
+            self._cpu_armed = False
+            self._cpu_failed_pid = None
             try:
                 self._reconnect.stop()
             except Exception:
@@ -3243,8 +3392,12 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     self._reset_cpu_limiter_ui(clear_config=False, log_result=False)
             except Exception:
                 pass
+            self._heartbeat_timer.stop()
+            self._macro_interval_timer.stop()
             self._set_controls_locked(False)
             self._set_status_visual(EngineState.ERROR, str(exc))
+            self._tray.update_state(EngineState.ERROR)
+            self._mini_overlay.update_state(EngineState.ERROR)
             self._append_log(f"Failed to start: {exc}")
 
     def trigger_test_once(self) -> None:
@@ -3276,11 +3429,32 @@ class AntiAfkWindow(_BaseFramelessWindow):
             return
 
         if isinstance(event, StateChangedEvent):
+            if self._suppress_idle_visual_on_rollback:
+                if event.state in (
+                    EngineState.RUNNING,
+                    EngineState.WAITING_FOCUS,
+                    EngineState.STOPPING,
+                ):
+                    return
+                if event.state == EngineState.IDLE:
+                    self._suppress_idle_visual_on_rollback = False
+                    self._set_controls_locked(False)
+                    self._reconnect.stop()
+                    self._heartbeat_timer.stop()
+                    self._macro_interval_timer.stop()
+                    self.countdown_label.setText("00:00")
+                    self.progress_bar.setValue(0)
+                    self.progress_bar.setProperty("idle", True)
+                    self._refresh_style(self.progress_bar)
+                    return
+
             self._set_status_visual(event.state, event.detail)
             self._tray.update_state(event.state)
             self._mini_overlay.update_state(event.state)
 
             if event.state in (EngineState.IDLE, EngineState.ERROR):
+                self._cpu_armed = False
+                self._cpu_failed_pid = None
                 self._set_controls_locked(False)
                 self._reconnect.stop()
                 if self._cpu_limiter.active_percent > 0:
@@ -3291,13 +3465,16 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 self.progress_bar.setValue(0)
                 self.progress_bar.setProperty("idle", True)
                 self._refresh_style(self.progress_bar)
-                if self._config.webhook_session:
+                if self._config.webhook_session and self._session_webhook_started:
+                    self._session_webhook_started = False
                     self._webhooks.notify(
                         self._config.webhook_url,
                         "session",
                         "Anti-AFK Stopped" if event.state == EngineState.IDLE else "Anti-AFK Error",
                         event.detail or "Session ended.",
                     )
+                else:
+                    self._session_webhook_started = False
             elif event.state == EngineState.STOPPING:
                 self.toggle_btn.setEnabled(False)
                 self.toggle_btn_text.setText("Stopping...")
@@ -3516,8 +3693,10 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     pass
 
         try:
-            self._config = self._read_config_from_ui(strict=False)
-            save_config(self._config, self._config_path)
+            candidate = self._read_config_from_ui(strict=False)
+            if self._save_config_if_valid(candidate, log_warning=False):
+                with self._state_snapshot_lock:
+                    self._config = candidate
         except Exception:
             pass
 

@@ -39,10 +39,24 @@ SM_CXSMICON = 49
 SM_CYSMICON = 50
 
 # Window styles / positioning
+GW_OWNER = 4
 GWL_EXSTYLE = -20
 WS_EX_TOPMOST = 0x00000008
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_NOACTIVATE = 0x08000000
+
+_MIN_APP_WINDOW_WIDTH = 50
+_MIN_APP_WINDOW_HEIGHT = 50
+_SYSTEM_HELPER_CLASSES: frozenset[str] = frozenset(
+    {
+        "ime",
+        "msctfime ui",
+        "cicmarshalwnd",
+        "sysshadow",
+        "tooltips_class32",
+        "progman",
+    }
+)
 
 HWND_TOPMOST = ctypes.c_void_p(-1)
 HWND_NOTOPMOST = ctypes.c_void_p(-2)
@@ -148,6 +162,15 @@ if IS_WINDOWS:
 
     _user32.GetWindowTextW.argtypes = (wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int)
     _user32.GetWindowTextW.restype = ctypes.c_int
+
+    _user32.GetWindow.argtypes = (wintypes.HWND, wintypes.UINT)
+    _user32.GetWindow.restype = wintypes.HWND
+
+    _user32.GetClassNameW.argtypes = (wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int)
+    _user32.GetClassNameW.restype = ctypes.c_int
+
+    _user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(_RECT))
+    _user32.GetWindowRect.restype = wintypes.BOOL
 
     _user32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
     _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
@@ -257,8 +280,11 @@ if IS_WINDOWS:
 
     _kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, ctypes.c_wchar_p)
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
+
+    _REAL_USER32 = _user32
 else:
     _user32 = None
+    _REAL_USER32 = None
     _kernel32 = None
 
 
@@ -382,6 +408,96 @@ def get_window_process_name(hwnd: int) -> str:
     return get_process_name_by_pid(int(pid.value))
 
 
+def get_window_class_name(hwnd: int) -> str:
+    """Return the Win32 class name for hwnd, or empty string if unavailable."""
+    if not IS_WINDOWS or _user32 is None or not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        length = _user32.GetClassNameW(wintypes.HWND(hwnd), buf, len(buf))
+        if isinstance(length, int) and length > 0:
+            return buf.value.strip()
+        return ""
+    except Exception:
+        return ""
+
+
+def get_window_owner(hwnd: int) -> int:
+    """Return the owner HWND (GW_OWNER) for hwnd, or 0 if unowned/unavailable."""
+    if not IS_WINDOWS or _user32 is None or not hwnd:
+        return 0
+    try:
+        owner = _user32.GetWindow(wintypes.HWND(hwnd), GW_OWNER)
+        if owner is None:
+            return 0
+        if isinstance(owner, int):
+            return owner
+        val = getattr(owner, "value", None)
+        return val if isinstance(val, int) else 0
+    except Exception:
+        return 0
+
+
+def get_window_ex_style(hwnd: int) -> int:
+    """Return Win32 GWL_EXSTYLE flags for hwnd, or 0 if unavailable."""
+    if not IS_WINDOWS or _user32 is None or not hwnd:
+        return 0
+    fn = _get_window_long_ptr
+    if _user32 is not _REAL_USER32:
+        fn = getattr(_user32, "GetWindowLongPtrW", None) or getattr(_user32, "GetWindowLongW", None)
+    if not callable(fn):
+        return 0
+    try:
+        val = fn(wintypes.HWND(hwnd), GWL_EXSTYLE)
+        return val if isinstance(val, int) else 0
+    except Exception:
+        return 0
+
+
+def get_window_rect(hwnd: int) -> Optional[tuple[int, int, int, int]]:
+    """Return the window's screen bounding rect (left, top, right, bottom), or None."""
+    if not IS_WINDOWS or _user32 is None or not hwnd:
+        return None
+    try:
+        rect = _RECT()
+        ok = _user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect))
+        if not isinstance(ok, (bool, int)) or not ok:
+            return None
+        return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+    except Exception:
+        return None
+
+
+def _is_window_iconic(hwnd: int) -> bool:
+    if not IS_WINDOWS or _user32 is None or not hwnd:
+        return False
+    try:
+        res = _user32.IsIconic(wintypes.HWND(hwnd))
+        return bool(res) if isinstance(res, (bool, int)) else False
+    except Exception:
+        return False
+
+
+def _is_app_top_level_window(hwnd: int) -> bool:
+    """Return True if hwnd is a genuine top-level app window (not an IME/tool/owned/tiny helper)."""
+    if not hwnd:
+        return False
+    if get_window_owner(hwnd) != 0:
+        return False
+    if get_window_ex_style(hwnd) & WS_EX_TOOLWINDOW:
+        return False
+    cls = get_window_class_name(hwnd).lower()
+    if cls and cls in _SYSTEM_HELPER_CLASSES:
+        return False
+    rect = get_window_rect(hwnd)
+    if rect is not None and not _is_window_iconic(hwnd):
+        width = rect[2] - rect[0]
+        height = rect[3] - rect[1]
+        if width < _MIN_APP_WINDOW_WIDTH or height < _MIN_APP_WINDOW_HEIGHT:
+            return False
+    return True
+
+
 def enum_visible_windows() -> list[WindowInfo]:
     """Enumerate visible top-level windows as WindowInfo(hwnd, title, process_name)."""
     if not IS_WINDOWS or _user32 is None:
@@ -395,6 +511,13 @@ def enum_visible_windows() -> list[WindowInfo]:
             title = get_window_title(hwnd).strip()
             if not title:
                 return True
+            cls = get_window_class_name(hwnd).lower()
+            if cls and cls in _SYSTEM_HELPER_CLASSES:
+                return True
+            rect = get_window_rect(hwnd)
+            if rect is not None and not _is_window_iconic(hwnd):
+                if (rect[2] - rect[0]) <= 0 or (rect[3] - rect[1]) <= 0:
+                    return True
             proc_name = get_window_process_name(hwnd)
             windows.append(WindowInfo(hwnd=int(hwnd), title=title, process_name=proc_name))
         except Exception:
@@ -423,7 +546,7 @@ def find_hidden_target_windows(
     target_process: str = "RobloxPlayerBeta.exe",
     target_title: str = "Roblox",
 ) -> list[WindowInfo]:
-    """Enumerate top-level hidden (non-visible) windows matching target criteria with non-empty titles."""
+    """Enumerate hidden top-level app windows matching target criteria (excluding IME/tool/tiny helpers)."""
     if not IS_WINDOWS or _user32 is None:
         return []
     matches: list[WindowInfo] = []
@@ -435,9 +558,11 @@ def find_hidden_target_windows(
             title = get_window_title(hwnd).strip()
             if not title:
                 return True
+            if not _is_app_top_level_window(int(hwnd)):
+                return True
             proc_name = get_window_process_name(hwnd)
             info = WindowInfo(hwnd=int(hwnd), title=title, process_name=proc_name)
-            if matches_target(info, target_mode, target_process, target_title):
+            if matches_target_window(info, target_mode, target_process, target_title):
                 matches.append(info)
         except Exception:
             pass
@@ -506,16 +631,39 @@ def is_target_focused(
     return matches_target_window(fg, target_mode, target_process, target_title), fg
 
 
+def _target_window_rank(win: WindowInfo) -> tuple[int, int, int, int, str]:
+    """Rank matching candidates so the main game window beats IME/tool/helper windows."""
+    is_app = _is_app_top_level_window(win.hwnd)
+    title_low = win.title.strip().lower()
+    rect = get_window_rect(win.hwnd)
+    area = 0
+    if rect is not None:
+        area = max(0, rect[2] - rect[0]) * max(0, rect[3] - rect[1])
+    return (
+        0 if is_app else 1,
+        0 if title_low == "roblox" else 1,
+        0 if "roblox" in title_low else 1,
+        -area,
+        title_low,
+    )
+
+
 def find_target_window(
     target_mode: str,
     target_process: str = "",
     target_title: str = "",
 ) -> Optional[WindowInfo]:
-    """Find the first visible top-level window matching the configured target."""
-    for win in enum_visible_windows():
-        if matches_target_window(win, target_mode, target_process, target_title):
-            return win
-    return None
+    """Find the best visible top-level window matching the configured target."""
+    candidates = [
+        win
+        for win in enum_visible_windows()
+        if matches_target_window(win, target_mode, target_process, target_title)
+    ]
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return min(candidates, key=_target_window_rank)
 
 
 def get_foreground_hwnd() -> Optional[int]:

@@ -100,7 +100,7 @@ def build_tray_icon_image(
 
 
 class TrayController:
-    """Runs pystray.Icon on a dedicated thread and marshals callbacks to Tk main thread."""
+    """Runs pystray.Icon on a dedicated thread and marshals callbacks to the UI main thread."""
 
     def __init__(
         self,

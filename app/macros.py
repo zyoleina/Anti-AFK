@@ -426,6 +426,19 @@ class MacroPlayer:
                 pass
         return released
 
+    def _is_target_focused(self, target_hwnd: Optional[int]) -> bool:
+        """Verify target window is foreground when target_hwnd and get_foreground_hwnd are available."""
+        if not target_hwnd:
+            return True
+        get_fg = getattr(self._win32, "get_foreground_hwnd", None)
+        if not callable(get_fg):
+            return True
+        try:
+            fg_hwnd = get_fg()
+        except Exception:
+            return False
+        return bool(fg_hwnd and int(fg_hwnd) == int(target_hwnd))
+
     def run_sync(
         self,
         macro: MacroDefinition,
@@ -445,6 +458,13 @@ class MacroPlayer:
             for step in macro.steps:
                 if stop_event.is_set():
                     return False, f"Macro '{macro.name}' cancelled after {executed_steps} step(s)."
+
+                if step.type != "delay" and not self._is_target_focused(target_hwnd):
+                    self.release_all_keys()
+                    return (
+                        False,
+                        f"Macro '{macro.name}' aborted after {executed_steps} step(s): target window lost focus.",
+                    )
 
                 if step.type in ("key_press", "key_hold"):
                     with self._input_lock:
@@ -518,14 +538,23 @@ class MacroRecorder:
         target_hwnd_getter: Callable[[], Optional[int]],
         on_finished: Optional[Callable[[list[MacroStep]], None]] = None,
         foreground_hwnd_getter: Optional[Callable[[], Optional[int]]] = None,
+        on_step_limit: Optional[Callable[[str], None]] = None,
+        user32_backend: Any = None,
+        win32_backend: Any = None,
+        grace_sec: float = 0.35,
     ) -> None:
         self._target_hwnd_getter = target_hwnd_getter
         self._on_finished = on_finished
         self._foreground_hwnd_getter = foreground_hwnd_getter
+        self._on_step_limit = on_step_limit
+        self._user32_override = user32_backend
+        self._win32 = win32_backend or win32_utils
+        self._grace_sec = max(0.0, float(grace_sec))
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._steps: list[MacroStep] = []
+        self._step_limit_warned = False
 
     def _is_target_foreground(self) -> bool:
         target_hwnd = self._target_hwnd_getter()
@@ -534,7 +563,7 @@ class MacroRecorder:
         if self._foreground_hwnd_getter is not None:
             fg_hwnd = self._foreground_hwnd_getter()
         else:
-            fg = win32_utils.get_foreground_window_info()
+            fg = self._win32.get_foreground_window_info()
             fg_hwnd = fg.hwnd if fg is not None else None
         return bool(fg_hwnd and int(fg_hwnd) == int(target_hwnd))
 
@@ -549,6 +578,7 @@ class MacroRecorder:
                 return False
             self._stop_event.clear()
             self._steps = []
+            self._step_limit_warned = False
             self._thread = threading.Thread(
                 target=self._poll_loop, name="AntiAFK-MacroRec", daemon=True
             )
@@ -566,18 +596,21 @@ class MacroRecorder:
             return list(self._steps)
 
     def _poll_loop(self) -> None:
-        if sys.platform != "win32":
-            return
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
-        user32.GetAsyncKeyState.restype = ctypes.c_short
+        if self._user32_override is not None:
+            user32 = self._user32_override
+        else:
+            if sys.platform != "win32":
+                return
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
+            user32.GetAsyncKeyState.restype = ctypes.c_short
 
         key_down_since: dict[str, float] = {}
         mouse_down_prev = {"left": False, "right": False}
         last_event_ts = time.monotonic()
 
         # Brief grace wait so the start-recording hotkey itself isn't recorded
-        if self._stop_event.wait(timeout=0.35):
+        if self._grace_sec > 0 and self._stop_event.wait(timeout=self._grace_sec):
             return
 
         while not self._stop_event.is_set():
@@ -594,27 +627,27 @@ class MacroRecorder:
                     if target_focused:
                         dur = max(0.03, min(10.0, now - down_t))
                         gap = down_t - last_event_ts
-                        self._append_step_with_gap(
+                        if self._append_step_with_gap(
                             gap,
                             MacroStep(
                                 type="key_hold" if dur >= 0.25 else "key_press",
                                 key=name,
                                 duration=round(dur, 2),
                             ),
-                        )
-                        last_event_ts = now
+                        ):
+                            last_event_ts = now
 
-            # Poll mouse buttons (capture window-relative coords inside target)
+            # Poll mouse buttons (capture window-relative coords inside target only when focused)
             for btn_name, vk in (("left", 0x01), ("right", 0x02)):
                 pressed = bool(user32.GetAsyncKeyState(vk) & 0x8000)
-                if pressed and not mouse_down_prev[btn_name]:
+                if target_focused and pressed and not mouse_down_prev[btn_name]:
                     hwnd = self._target_hwnd_getter()
-                    pos = win32_utils.get_cursor_pos()
+                    pos = self._win32.get_cursor_pos()
                     if hwnd and pos is not None:
-                        rel = win32_utils.screen_to_client_relative(hwnd, pos[0], pos[1])
+                        rel = self._win32.screen_to_client_relative(hwnd, pos[0], pos[1])
                         if rel is not None:
                             gap = now - last_event_ts
-                            self._append_step_with_gap(
+                            if self._append_step_with_gap(
                                 gap,
                                 MacroStep(
                                     type="mouse_click",
@@ -622,8 +655,8 @@ class MacroRecorder:
                                     rel_x=rel[0],
                                     rel_y=rel[1],
                                 ),
-                            )
-                            last_event_ts = now
+                            ):
+                                last_event_ts = now
                 mouse_down_prev[btn_name] = pressed
 
             self._stop_event.wait(timeout=self.POLL_INTERVAL)
@@ -636,8 +669,48 @@ class MacroRecorder:
             except Exception:
                 pass
 
-    def _append_step_with_gap(self, gap_sec: float, step: MacroStep) -> None:
+    def _append_step_with_gap(self, gap_sec: float, step: MacroStep) -> bool:
+        """Append step (and optional auto-delay) without exceeding MAX_MACRO_STEPS or leaving orphan delays."""
+        appended = False
+        limit_hit = False
+        should_warn = False
+
         with self._lock:
-            if self._steps and gap_sec >= 0.08:
-                self._steps.append(MacroStep(type="delay", seconds=round(min(30.0, gap_sec), 2)))
-            self._steps.append(step)
+            cur_len = len(self._steps)
+            if cur_len >= MAX_MACRO_STEPS:
+                limit_hit = True
+            else:
+                needs_delay = bool(self._steps) and gap_sec >= 0.08
+                if needs_delay:
+                    if cur_len + 2 <= MAX_MACRO_STEPS:
+                        self._steps.append(
+                            MacroStep(type="delay", seconds=round(min(30.0, gap_sec), 2))
+                        )
+                        self._steps.append(step)
+                        appended = True
+                    else:
+                        # At MAX_MACRO_STEPS - 1: skip auto-delay cleanly so we never hit 501 or leave an orphan delay
+                        self._steps.append(step)
+                        appended = True
+                        limit_hit = True
+                else:
+                    self._steps.append(step)
+                    appended = True
+
+                if len(self._steps) >= MAX_MACRO_STEPS:
+                    limit_hit = True
+
+            if limit_hit and not self._step_limit_warned:
+                self._step_limit_warned = True
+                should_warn = True
+
+        if limit_hit:
+            self._stop_event.set()
+        if should_warn and callable(self._on_step_limit):
+            try:
+                self._on_step_limit(
+                    f"Quick Record stopped: reached maximum limit of {MAX_MACRO_STEPS} steps."
+                )
+            except Exception:
+                pass
+        return appended

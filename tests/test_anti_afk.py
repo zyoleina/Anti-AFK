@@ -1663,6 +1663,645 @@ class TestAuditHardeningFixes(unittest.TestCase):
                 win._shutdown_once()
                 qt_app.processEvents()
 
+    def test_find_hidden_target_windows_matches_hidden_roblox(self) -> None:
+        from app import win32_utils
+
+        fake_u32 = MagicMock()
+
+        def fake_enum(cb, _lparam):
+            for hwnd in (101, 102, 103):
+                cb(hwnd, 0)
+            return True
+
+        fake_u32.EnumWindows.side_effect = fake_enum
+        # 101: visible Roblox (skip), 102: hidden Roblox (match), 103: hidden Notepad (skip)
+        fake_u32.IsWindowVisible.side_effect = lambda h: h == 101
+        titles = {101: "Roblox", 102: "Roblox", 103: "Untitled - Notepad"}
+        procs = {101: "RobloxPlayerBeta.exe", 102: "RobloxPlayerBeta.exe", 103: "notepad.exe"}
+
+        with (
+            patch.object(win32_utils, "IS_WINDOWS", True),
+            patch.object(win32_utils, "_user32", fake_u32),
+            patch.object(win32_utils, "get_window_title", side_effect=lambda h: titles.get(h, "")),
+            patch.object(
+                win32_utils, "get_window_process_name", side_effect=lambda h: procs.get(h, "")
+            ),
+        ):
+            found = win32_utils.find_hidden_target_windows("process", "RobloxPlayerBeta.exe", "Roblox")
+        self.assertEqual([w.hwnd for w in found], [102])
+
+    def test_config_hotkey_validation_non_str_and_empty_allowed(self) -> None:
+        # Non-str hotkeys must fail EVEN when hotkey_validator is None
+        for field_name in ("hotkey", "hide_window_hotkey", "macro_record_hotkey"):
+            cfg = AppConfig()
+            setattr(cfg, field_name, 123)  # type: ignore[arg-type]
+            errs = cfg.validate(hotkey_validator=None)
+            self.assertTrue(
+                any("must be a string" in e.lower() for e in errs),
+                f"{field_name}=123 should fail with hotkey_validator=None, got {errs}",
+            )
+
+        # Empty string "" is valid (disabled) for all 3 hotkeys even with strict validator
+        cfg_empty = AppConfig(hotkey="", hide_window_hotkey="", macro_record_hotkey="")
+        self.assertEqual(cfg_empty.validate(hotkey_validator=lambda _s: False), [])
+
+        # Non-empty invalid secondary hotkey caught when hotkey_validator is provided
+        cfg_bad = AppConfig(hotkey="F8", hide_window_hotkey="INVALID_KEY", macro_record_hotkey="")
+        errs_bad = cfg_bad.validate(hotkey_validator=lambda s: s == "F8")
+        self.assertTrue(any("hide-window hotkey" in e.lower() for e in errs_bad))
+
+    def test_invalid_config_save_guard_flush_and_shutdown_and_warning_reset(self) -> None:
+        import json
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.config import save_config
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+            secret_url = "https://discord.com/api/webhooks/123456789/KeepMeSafeToken99"
+            initial = AppConfig(interval_min=60, interval_max=120, webhook_url=secret_url)
+            self.assertTrue(save_config(initial, cfg_path))
+
+            win = AntiAfkWindow(config_path=cfg_path)
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                # 1. Make config invalid (min > max) -> _flush_save skips write and warns ONCE
+                win.interval_min_edit.setText("500")
+                win.interval_max_edit.setText("10")
+                win._flush_save()
+                disk_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk_data["interval_min"], 60)
+                self.assertEqual(disk_data["webhook_url"], secret_url)
+                self.assertTrue(win._invalid_config_warned)
+
+                warn_count_1 = sum(
+                    1 for line in win._log_buffer.lines() if "Skipped saving config.json" in line
+                )
+                self.assertEqual(warn_count_1, 1)
+
+                # Calling _flush_save again while still invalid must NOT spam warnings
+                win._flush_save()
+                warn_count_2 = sum(
+                    1 for line in win._log_buffer.lines() if "Skipped saving config.json" in line
+                )
+                self.assertEqual(warn_count_2, 1)
+
+                # 2. Fix config -> _flush_save saves AND resets warning flag
+                win.interval_min_edit.setText("45")
+                win.interval_max_edit.setText("90")
+                win._flush_save()
+                self.assertFalse(win._invalid_config_warned)
+                disk_data_ok = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk_data_ok["interval_min"], 45)
+                self.assertEqual(disk_data_ok["webhook_url"], secret_url)
+
+                # 3. Make invalid again -> warning fires again; _shutdown_once MUST NOT overwrite disk
+                win.interval_min_edit.setText("999")
+                win.interval_max_edit.setText("10")
+                win._flush_save()
+                warn_count_3 = sum(
+                    1 for line in win._log_buffer.lines() if "Skipped saving config.json" in line
+                )
+                self.assertEqual(warn_count_3, 2)
+
+                win._shutdown_once()
+                disk_after_shutdown = json.loads(cfg_path.read_text(encoding="utf-8"))
+                self.assertEqual(disk_after_shutdown["interval_min"], 45)
+                self.assertEqual(disk_after_shutdown["webhook_url"], secret_url)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_macro_recorder_mouse_focus_guard_no_false_click_on_focus_switch(self) -> None:
+        from app.macros import MacroRecorder
+
+        # Timeline of polls:
+        # poll 1: unfocused, left mouse held down -> must NOT record, sets mouse_down_prev=True
+        # poll 2: focused into Roblox while left mouse STILL held down -> must NOT emit false click!
+        # poll 3: focused, left mouse released -> sets mouse_down_prev=False
+        # poll 4: focused, fresh left mouse press -> MUST record 1 click at (50, 60)
+        frames = [
+            (200, True),   # unfocused, LMB down
+            (100, True),   # focused, LMB still down (no false click!)
+            (100, False),  # focused, LMB up
+            (100, True),   # focused, LMB fresh press (record!)
+            (100, False),  # focused, LMB up
+        ]
+        state = {"idx": 0}
+        done_ev = threading.Event()
+
+        class FakeUser32:
+            def GetAsyncKeyState(self, vk: int) -> int:
+                i = min(state["idx"], len(frames) - 1)
+                if vk == 0x01:
+                    pressed = frames[i][1]
+                    state["idx"] += 1
+                    if state["idx"] >= len(frames):
+                        done_ev.set()
+                    return -32768 if pressed else 0
+                return 0
+
+        class FakeWin32:
+            def get_cursor_pos(self):
+                return (50, 60)
+
+            def screen_to_client_relative(self, hwnd, x, y):
+                return (x, y)
+
+        rec = MacroRecorder(
+            target_hwnd_getter=lambda: 100,
+            foreground_hwnd_getter=lambda: frames[min(state["idx"], len(frames) - 1)][0],
+            user32_backend=FakeUser32(),
+            win32_backend=FakeWin32(),
+            grace_sec=0.0,
+        )
+        rec.POLL_INTERVAL = 0.005
+        self.assertTrue(rec.start())
+        try:
+            self.assertTrue(done_ev.wait(timeout=2.0))
+        finally:
+            steps = rec.stop()
+
+        clicks = [s for s in steps if s.type == "mouse_click"]
+        self.assertEqual(len(clicks), 1, f"Expected strictly 1 click (no false focus-switch click), got {clicks}")
+        self.assertEqual((clicks[0].button, clicks[0].rel_x, clicks[0].rel_y), ("left", 50, 60))
+
+    def test_macro_player_per_step_focus_guard_and_target_none_compat(self) -> None:
+        from app.macros import MacroDefinition, MacroPlayer, MacroStep
+
+        # 1. Mid-run focus loss aborts before next input step and releases any held keys
+        fg_hwnd = [100]
+        fake_in = FakeInputBackend()
+        orig_key_up = fake_in.keyUp
+
+        def key_up_loses_focus(key: str) -> None:
+            orig_key_up(key)
+            # Lose focus right after step 1 finishes
+            fg_hwnd[0] = 999
+
+        fake_in.keyUp = key_up_loses_focus  # type: ignore[method-assign]
+
+        fake_w32 = MagicMock()
+        fake_w32.get_foreground_hwnd.side_effect = lambda: fg_hwnd[0]
+        player = MacroPlayer(input_backend=fake_in, win32_backend=fake_w32)
+        macro = MacroDefinition(
+            name="FocusCheckMacro",
+            steps=[
+                MacroStep(type="key_press", key="w", duration=0.01),
+                MacroStep(type="key_press", key="s", duration=0.01),
+            ],
+        )
+        # Pre-seed an active key to verify release_all_keys runs on abort
+        player._active_keys.add("shift")
+        ok, msg = player.run_sync(macro, threading.Event(), target_hwnd=100)
+        self.assertFalse(ok)
+        self.assertIn("lost focus", msg.lower())
+        self.assertIn(("keyDown", "w"), fake_in.events)
+        self.assertNotIn(("keyDown", "s"), fake_in.events)
+        self.assertIn(("keyUp", "shift"), fake_in.events)
+        self.assertEqual(player._active_keys, set())
+
+        # 2. target_hwnd=None stays compatible (runs without calling get_foreground_hwnd)
+        fake_in2 = FakeInputBackend()
+        fake_w32_2 = MagicMock()
+        fake_w32_2.get_foreground_hwnd.return_value = 999
+        player2 = MacroPlayer(input_backend=fake_in2, win32_backend=fake_w32_2)
+        ok2, _ = player2.run_sync(
+            MacroDefinition(name="NoHwnd", steps=[MacroStep(type="key_press", key="space", duration=0.01)]),
+            threading.Event(),
+            target_hwnd=None,
+        )
+        self.assertTrue(ok2)
+
+    def test_macro_step_cap_499_boundary_no_orphan_delay_and_manual_validation(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.macros import MAX_MACRO_STEPS, MacroRecorder, MacroStep
+        from app.ui import AntiAfkWindow
+
+        warnings: list[str] = []
+        rec = MacroRecorder(
+            target_hwnd_getter=lambda: 100,
+            on_step_limit=warnings.append,
+        )
+        # Pre-fill 499 key steps (1 below MAX_MACRO_STEPS)
+        rec._steps = [MacroStep(type="key_press", key="w", duration=0.05) for _ in range(MAX_MACRO_STEPS - 1)]
+        # Adding a step with gap >= 0.08 must NOT produce 501 steps and must NOT leave an orphan delay
+        appended = rec._append_step_with_gap(1.0, MacroStep(type="key_press", key="space", duration=0.05))
+        self.assertTrue(appended)
+        self.assertEqual(len(rec._steps), MAX_MACRO_STEPS)
+        self.assertEqual(rec._steps[-1].type, "key_press")
+        self.assertEqual(rec._steps[-1].key, "space")
+        self.assertTrue(rec._stop_event.is_set())
+        self.assertEqual(len(warnings), 1)
+
+        # Further appends at 500 are rejected and warning is not duplicated
+        self.assertFalse(rec._append_step_with_gap(1.0, MacroStep(type="key_press", key="a", duration=0.05)))
+        self.assertEqual(len(rec._steps), MAX_MACRO_STEPS)
+        self.assertEqual(len(warnings), 1)
+
+        # Manual UI _add_macro_step validation & cap
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                # Reject invalid mouse button
+                win.step_type_combo.setCurrentText("mouse_click")
+                win.step_arg_edit.setText("banana,10,20")
+                win._add_macro_step()
+                self.assertEqual(len(win._editing_macro.steps), 0)
+
+                # Reject negative coordinates
+                win.step_arg_edit.setText("left,-5,20")
+                win._add_macro_step()
+                self.assertEqual(len(win._editing_macro.steps), 0)
+
+                # Reject out-of-range scroll
+                win.step_type_combo.setCurrentText("scroll")
+                win.step_arg_edit.setText("0")
+                win._add_macro_step()
+                win.step_arg_edit.setText("99")
+                win._add_macro_step()
+                self.assertEqual(len(win._editing_macro.steps), 0)
+
+                # Reject non-finite duration
+                win.step_type_combo.setCurrentText("key_press")
+                win.step_arg_edit.setText("space")
+                win.step_dur_edit.setText("nan")
+                win._add_macro_step()
+                self.assertEqual(len(win._editing_macro.steps), 0)
+
+                # Enforce MAX_MACRO_STEPS in manual editor
+                win._editing_macro.steps = [
+                    MacroStep(type="delay", seconds=0.1) for _ in range(MAX_MACRO_STEPS)
+                ]
+                win.step_dur_edit.setText("0.1")
+                win._add_macro_step()
+                self.assertEqual(len(win._editing_macro.steps), MAX_MACRO_STEPS)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_toggle_running_reconnect_abort_and_delayed_reconnect_macro_guards(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.macros import MacroDefinition, MacroStep
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                # 1. Invalid reconnect URL aborts BEFORE engine.start()
+                fake_engine = MagicMock()
+                fake_engine.is_running = False
+                win._engine = fake_engine
+                win.reconnect_toggle.setChecked(True)
+                win.reconnect_url_edit.setText("http://evil.example/not-roblox")
+                win.toggle_running()
+                fake_engine.start.assert_not_called()
+                self.assertEqual(win.pill_label.text(), "Error")
+
+                # 2. Valid URL, but _reconnect.start() fails -> rolls back, preserves ERROR, no Stopped webhook
+                win.reconnect_url_edit.setText("roblox://placeId=123456")
+                win.wh_session_cb.setChecked(True)
+                win.webhook_url_edit.setText(
+                    "https://discord.com/api/webhooks/123456789/AbCdEfGhIjKlMnOpQr"
+                )
+                win._webhooks = MagicMock()
+                win._reconnect = MagicMock()
+                win._reconnect.start.return_value = (False, "Reconnect init failed")
+
+                win.toggle_running()
+                fake_engine.start.assert_called_once()
+                fake_engine.stop.assert_called_once_with(wait=False)
+                self.assertEqual(win.pill_label.text(), "Error")
+
+                # Simulate async queued RUNNING -> STOPPING -> IDLE events arriving after rollback
+                win._handle_engine_event_ui(StateChangedEvent(EngineState.RUNNING, "Starting..."))
+                win._handle_engine_event_ui(StateChangedEvent(EngineState.STOPPING, "Stopping..."))
+                win._handle_engine_event_ui(StateChangedEvent(EngineState.IDLE, "Idle"))
+                # ERROR status must NOT be overwritten and NO spurious Stopped webhook sent
+                self.assertEqual(win.pill_label.text(), "Error")
+                win._webhooks.notify.assert_not_called()
+
+                # 3. _run_delayed_reconnect_macro guards
+                win._start_macro_async = MagicMock(return_value=True)
+                m = MacroDefinition(name="ReconnectMacro", steps=[MacroStep(type="delay", seconds=0.1)])
+                win._macros_map = {"ReconnectMacro": m}
+                win._config.macro_trigger_mode = "Reconnect"
+                win._config.active_macro_name = "ReconnectMacro"
+
+                # Guard A: stopped engine
+                fake_engine.is_running = False
+                win._run_delayed_reconnect_macro("ReconnectMacro")
+                win._start_macro_async.assert_not_called()
+
+                # Guard B: changed trigger mode
+                fake_engine.is_running = True
+                win._config.macro_trigger_mode = "Off"
+                win._run_delayed_reconnect_macro("ReconnectMacro")
+                win._start_macro_async.assert_not_called()
+
+                # Guard C: active macro changed/renamed
+                win._config.macro_trigger_mode = "Reconnect"
+                win._config.active_macro_name = "OtherMacro"
+                win._run_delayed_reconnect_macro("ReconnectMacro")
+                win._start_macro_async.assert_not_called()
+
+                # Guard D: missing or empty macro
+                win._config.active_macro_name = "ReconnectMacro"
+                win._macros_map = {"ReconnectMacro": MacroDefinition(name="ReconnectMacro", steps=[])}
+                win._run_delayed_reconnect_macro("ReconnectMacro")
+                win._start_macro_async.assert_not_called()
+
+                # Valid state executes via _start_macro_async
+                win._macros_map = {"ReconnectMacro": m}
+                win._run_delayed_reconnect_macro("ReconnectMacro")
+                win._start_macro_async.assert_called_once()
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_cpu_limiter_poll_reapply_failed_pid_reset_stays_off_after_stop_and_hide_btn_reset(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.process_tools import CpuLimitResult, TargetProcessInfo
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                target_box: list[TargetProcessInfo | None] = [None]
+                win._get_current_target_info = lambda: target_box[0]  # type: ignore[method-assign]
+
+                fake_limiter = MagicMock()
+                fake_limiter.active_percent = 0
+                fake_limiter.reap_if_exited.return_value = False
+                fake_limiter.clear.return_value = CpuLimitResult(True, 0, 0, 0, "Status: Off")
+                fake_limiter.close.return_value = CpuLimitResult(True, 0, 0, 0, "Status: Off")
+                win._cpu_limiter = fake_limiter
+
+                # 1. hide_toggle_btn resets to "Hide Game" when _visibility_ctrl.is_hidden is False
+                win.hide_toggle_btn.setText("Restore Game")
+                win._poll_target_ram()
+                self.assertEqual(win.hide_toggle_btn.text(), "Hide Game")
+
+                # 2. Arm 35% while target not running -> target appears -> applies once, failed PID does not spam
+                win._select_cpu_limit(35)
+                self.assertTrue(win._cpu_armed)
+                fake_limiter.apply_limit.return_value = CpuLimitResult(
+                    False, 555, 0, 0, "CPU limit AccessDenied"
+                )
+                target_box[0] = TargetProcessInfo(10, 555, "Roblox", "RobloxPlayerBeta.exe", 500.0)
+                win._poll_target_ram()
+                self.assertEqual(fake_limiter.apply_limit.call_count, 1)
+                self.assertEqual(win._cpu_failed_pid, 555)
+
+                # Second poll with same PID 555 must NOT spam apply_limit
+                win._poll_target_ram()
+                self.assertEqual(fake_limiter.apply_limit.call_count, 1)
+
+                # Changing preset resets failed PID and retries
+                fake_limiter.apply_limit.return_value = CpuLimitResult(
+                    True, 555, 20, 2000, "Active: 20% (PID 555)"
+                )
+                win._select_cpu_limit(20)
+                self.assertEqual(fake_limiter.apply_limit.call_count, 2)
+                self.assertIsNone(win._cpu_failed_pid)
+
+                # Simulate failure again, then target exits (info is None) -> failed PID resets
+                fake_limiter.active_percent = 0
+                fake_limiter.apply_limit.return_value = CpuLimitResult(False, 555, 0, 0, "Denied")
+                win._poll_target_ram()
+                self.assertEqual(win._cpu_failed_pid, 555)
+                target_box[0] = None
+                win._poll_target_ram()
+                self.assertIsNone(win._cpu_failed_pid)
+
+                # Target reappears with new PID 777 -> re-applies cleanly
+                fake_limiter.apply_limit.return_value = CpuLimitResult(
+                    True, 777, 20, 2000, "Active: 20% (PID 777)"
+                )
+                target_box[0] = TargetProcessInfo(20, 777, "Roblox", "RobloxPlayerBeta.exe", 510.0)
+                win._poll_target_ram()
+                self.assertEqual(fake_limiter.apply_limit.call_args.args[:2], (777, 20))
+
+                # 3. Stopping Anti-AFK clears _cpu_armed so next _poll_target_ram tick does NOT re-enable cap
+                fake_engine = MagicMock()
+                fake_engine.is_running = True
+                win._engine = fake_engine
+                fake_limiter.active_percent = 20
+                calls_before_stop = fake_limiter.apply_limit.call_count
+                win.toggle_running()  # Stop
+                fake_limiter.active_percent = 0
+                self.assertFalse(win._cpu_armed)
+                self.assertEqual(win._config.cpu_limit_percent, 20)
+                win._poll_target_ram()
+                self.assertEqual(
+                    fake_limiter.apply_limit.call_count,
+                    calls_before_stop,
+                    "CPU limiter must stay off after Stop and NOT re-apply on next poll tick",
+                )
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_dwm_set_window_attribute_uses_wintypes_hwnd_and_webhook_uses_version(self) -> None:
+        import ctypes
+        from ctypes import wintypes
+        from app import __version__
+        from app.theme import set_dwm_dark_mode
+        from app.webhooks import WebhookNotifier
+
+        fake_dwm = MagicMock()
+        self.assertTrue(set_dwm_dark_mode(0x12345678, dwmapi_mod=fake_dwm))
+        self.assertEqual(
+            fake_dwm.DwmSetWindowAttribute.argtypes,
+            [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD],
+        )
+        self.assertEqual(fake_dwm.DwmSetWindowAttribute.restype, ctypes.c_long)
+        hwnd_arg = fake_dwm.DwmSetWindowAttribute.call_args.args[0]
+        self.assertIsInstance(hwnd_arg, wintypes.HWND)
+        self.assertEqual(int(hwnd_arg.value), 0x12345678)
+
+        captured: list[str] = []
+        notifier = WebhookNotifier()
+        notifier.notify = lambda url, cat, title, desc, **kw: captured.append(desc) or True  # type: ignore[method-assign]
+        notifier.send_test("https://discord.com/api/webhooks/123456789/AbCdEfGhIjKl")
+        self.assertEqual(len(captured), 1)
+        self.assertIn(f"v{__version__}", captured[0])
+
+    def test_find_hidden_target_windows_skips_ime_owned_tool_and_tiny_helpers(self) -> None:
+        from app import win32_utils
+
+        fake_u32 = MagicMock()
+
+        # Hidden candidates all belonging to RobloxPlayerBeta.exe:
+        # 201: IME class ("Default IME") -> skip
+        # 202: MSCTFIME UI class ("MSCTFIME UI") -> skip
+        # 203: Owned window (GW_OWNER != 0) -> skip
+        # 204: WS_EX_TOOLWINDOW -> skip
+        # 205: Tiny 10x10 helper window -> skip
+        # 206: Real hidden Roblox game window (1280x720, unowned, non-tool, normal class) -> KEEP
+        hwnds = (201, 202, 203, 204, 205, 206)
+
+        def fake_enum(cb, _lparam):
+            for h in hwnds:
+                cb(h, 0)
+            return True
+
+        fake_u32.EnumWindows.side_effect = fake_enum
+        fake_u32.IsWindowVisible.return_value = False
+
+        titles = {
+            201: "Default IME",
+            202: "MSCTFIME UI",
+            203: "Roblox Popup",
+            204: "Roblox Tool",
+            205: "Roblox",
+            206: "Roblox",
+        }
+        classes = {
+            201: "IME",
+            202: "MSCTFIME UI",
+            203: "WINDOWSCLIENT",
+            204: "WINDOWSCLIENT",
+            205: "WINDOWSCLIENT",
+            206: "WINDOWSCLIENT",
+        }
+        owners = {203: 206}
+        ex_styles = {204: win32_utils.WS_EX_TOOLWINDOW}
+        rects = {
+            201: (0, 0, 0, 0),
+            202: (0, 0, 0, 0),
+            203: (0, 0, 400, 300),
+            204: (0, 0, 400, 300),
+            205: (0, 0, 10, 10),
+            206: (100, 100, 1380, 820),
+        }
+
+        with (
+            patch.object(win32_utils, "IS_WINDOWS", True),
+            patch.object(win32_utils, "_user32", fake_u32),
+            patch.object(win32_utils, "get_window_title", side_effect=lambda h: titles.get(h, "")),
+            patch.object(win32_utils, "get_window_process_name", return_value="RobloxPlayerBeta.exe"),
+            patch.object(win32_utils, "get_window_class_name", side_effect=lambda h: classes.get(h, "")),
+            patch.object(win32_utils, "get_window_owner", side_effect=lambda h: owners.get(h, 0)),
+            patch.object(win32_utils, "get_window_ex_style", side_effect=lambda h: ex_styles.get(h, 0)),
+            patch.object(win32_utils, "get_window_rect", side_effect=lambda h: rects.get(h)),
+            patch.object(win32_utils, "_is_window_iconic", return_value=False),
+        ):
+            found = win32_utils.find_hidden_target_windows("process", "RobloxPlayerBeta.exe", "Roblox")
+
+        self.assertEqual([w.hwnd for w in found], [206])
+
+    def test_find_target_window_prefers_real_roblox_over_visible_ime_helpers(self) -> None:
+        from app import win32_utils
+
+        # Alphabetically "Default IME" and "MSCTFIME UI" would sort BEFORE "Roblox",
+        # so find_target_window() must rank the genuine Roblox game window first.
+        visible = [
+            win32_utils.WindowInfo(hwnd=301, title="Default IME", process_name="RobloxPlayerBeta.exe"),
+            win32_utils.WindowInfo(hwnd=302, title="MSCTFIME UI", process_name="RobloxPlayerBeta.exe"),
+            win32_utils.WindowInfo(hwnd=303, title="Roblox", process_name="RobloxPlayerBeta.exe"),
+        ]
+        classes = {301: "IME", 302: "MSCTFIME UI", 303: "WINDOWSCLIENT"}
+        rects = {301: (0, 0, 0, 0), 302: (0, 0, 0, 0), 303: (0, 0, 1280, 720)}
+
+        with (
+            patch.object(win32_utils, "enum_visible_windows", return_value=visible),
+            patch.object(win32_utils, "get_window_class_name", side_effect=lambda h: classes.get(h, "")),
+            patch.object(win32_utils, "get_window_owner", return_value=0),
+            patch.object(win32_utils, "get_window_ex_style", return_value=0),
+            patch.object(win32_utils, "get_window_rect", side_effect=lambda h: rects.get(h)),
+            patch.object(win32_utils, "_is_window_iconic", return_value=False),
+        ):
+            picked = win32_utils.find_target_window("process", "RobloxPlayerBeta.exe", "Roblox")
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.hwnd, 303)
+
+        # Even when Win32 class/rect metadata is unavailable (minimal mocks), exact "Roblox" still beats helpers
+        with (
+            patch.object(win32_utils, "enum_visible_windows", return_value=visible),
+            patch.object(win32_utils, "get_window_class_name", return_value=""),
+            patch.object(win32_utils, "get_window_owner", return_value=0),
+            patch.object(win32_utils, "get_window_ex_style", return_value=0),
+            patch.object(win32_utils, "get_window_rect", return_value=None),
+        ):
+            picked_fallback = win32_utils.find_target_window("process", "RobloxPlayerBeta.exe", "Roblox")
+        self.assertIsNotNone(picked_fallback)
+        self.assertEqual(picked_fallback.hwnd, 303)
+
+    def test_hide_recover_hide_sequence_targets_real_game_window_without_orphan_scan(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.process_tools import TargetProcessInfo
+        from app import ui as ui_mod
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                game_info = TargetProcessInfo(
+                    hwnd=9001, pid=4444, title="Roblox", process_name="RobloxPlayerBeta.exe", working_set_mb=600.0
+                )
+                hidden_state = {"hwnd": None}
+
+                fake_vis = MagicMock()
+                type(fake_vis).is_hidden = property(lambda _s: hidden_state["hwnd"] is not None)
+                type(fake_vis).hidden_hwnd = property(lambda _s: hidden_state["hwnd"])
+
+                def fake_hide(hwnd: int) -> bool:
+                    hidden_state["hwnd"] = hwnd
+                    return True
+
+                def fake_restore() -> bool:
+                    if hidden_state["hwnd"] is None:
+                        return False
+                    hidden_state["hwnd"] = None
+                    return True
+
+                fake_vis.hide_window.side_effect = fake_hide
+                fake_vis.restore_window.side_effect = fake_restore
+                fake_vis.restore_if_hidden.side_effect = fake_restore
+                win._visibility_ctrl = fake_vis
+                win._get_current_target_info = lambda: game_info  # type: ignore[method-assign]
+
+                with patch.object(ui_mod, "restore_orphaned_hidden_windows", return_value=0) as mock_orphan:
+                    # 1. Hide Game -> hides real game hwnd 9001
+                    win.toggle_target_window_visibility()
+                    fake_vis.hide_window.assert_called_with(9001)
+                    self.assertEqual(win.hide_toggle_btn.text(), "Restore Game")
+
+                    # 2. Recover -> restores tracked hwnd 9001 and skips orphan scan
+                    win._recover_hidden_target_windows()
+                    self.assertIsNone(hidden_state["hwnd"])
+                    self.assertEqual(win.hide_toggle_btn.text(), "Hide Game")
+                    mock_orphan.assert_not_called()
+
+                    # 3. Hide Game again -> targets real game hwnd 9001 again
+                    win.toggle_target_window_visibility()
+                    self.assertEqual(fake_vis.hide_window.call_args_list[-1].args, (9001,))
+                    self.assertEqual(win.hide_toggle_btn.text(), "Restore Game")
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()
