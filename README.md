@@ -7,7 +7,7 @@
     <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4?style=flat-square" alt="Platform: Windows 10/11" />
     <img src="https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat-square" alt="Python 3.10+" />
     <img src="https://img.shields.io/badge/UI-PySide6-41CD52?style=flat-square" alt="UI: PySide6" />
-    <img src="https://img.shields.io/badge/tests-<TEST_COUNT>%20passed-2EA44F?style=flat-square" alt="Tests: 54 passed" />
+    <img src="https://img.shields.io/badge/tests-54%20passed-2EA44F?style=flat-square" alt="Tests: 54 passed" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPLv3-blue?style=flat-square" alt="License: GPLv3" /></a>
   </p>
 
