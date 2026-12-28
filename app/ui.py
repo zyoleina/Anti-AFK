@@ -57,6 +57,7 @@ from app.config import (
     get_app_icon_path,
     get_default_config_path,
     get_macros_dir,
+    is_default_config_path,
     is_valid_key_name,
     load_config_with_status,
     save_config,
@@ -89,12 +90,14 @@ from app.macros import (
 )
 from app.process_tools import (
     CpuLimiter,
+    TargetAudioMuteController,
     WindowVisibilityController,
     get_target_process_info,
     restore_orphaned_hidden_windows,
     trim_process_working_set,
 )
 from app.reconnect import (
+    DisconnectPolicyDecision,
     ReconnectConfig,
     ReconnectMonitor,
     capture_disconnect_reference_crop,
@@ -112,7 +115,11 @@ from app.theme import (
     build_stylesheet,
 )
 from app.tray import TRAY_AVAILABLE, TrayController
-from app.webhooks import WebhookNotifier, is_valid_discord_webhook_url
+from app.webhooks import (
+    WebhookNotifier,
+    capture_target_snapshot_bytes,
+    is_valid_discord_webhook_url,
+)
 from app import win32_utils
 
 _ACTION_LABELS: tuple[tuple[str, str], ...] = (
@@ -122,6 +129,15 @@ _ACTION_LABELS: tuple[tuple[str, str], ...] = (
     ("left_click", "Left Click (Safe)"),
     ("right_click", "Right Click (Safe)"),
 )
+
+_PROFILE_CHOICES: tuple[tuple[str, str], ...] = (
+    ("standard", "Standard"),
+    ("static_trading", "Static / Trading"),
+    ("simulator", "Simulator"),
+    ("obby_platformer", "Obby / Platformer"),
+)
+
+_HIDDEN_TARGET_WARNING_TEXT = "Target hidden — inputs paused until restored"
 
 
 def format_mmss(total_seconds: int) -> str:
@@ -719,9 +735,19 @@ class AntiAfkWindow(_BaseFramelessWindow):
         if not FRAMELESS_AVAILABLE:
             self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
 
-        self._config_path = Path(config_path) if config_path else get_default_config_path()
+        # Active profile config path; shared assets (macros/ and disconnect_ref.png) resolve
+        # inside self._config_path.parent (shared when --config is in the app directory;
+        # untouched/unrenamed in all cases).
+        self._config_path = (
+            Path(config_path).resolve(strict=False)
+            if config_path
+            else get_default_config_path().resolve(strict=False)
+        )
+        self._is_custom_profile = not is_default_config_path(self._config_path)
         self._macros_dir = get_macros_dir(self._config_path)
         self._disconnect_crop_path = self._config_path.parent / "disconnect_ref.png"
+        if self._is_custom_profile:
+            self.setWindowTitle(f"Anti-AFK — {self._config_path.name}")
         load_res = load_config_with_status(self._config_path)
         self._config: AppConfig = load_res.config
 
@@ -735,6 +761,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
         self._cpu_failed_pid: Optional[int] = None
         self._session_webhook_started = False
         self._suppress_idle_visual_on_rollback = False
+        self._hidden_afk_warned = False
+        self._last_visual_state: EngineState = EngineState.IDLE
+        self._last_visual_detail = ""
         self._log_expanded = False
         self._tab_saved_height: Optional[int] = None
         self._applied_backdrop = "Solid Dark"
@@ -791,13 +820,19 @@ class AntiAfkWindow(_BaseFramelessWindow):
         )
         self._cpu_limiter = CpuLimiter()
         self._visibility_ctrl = WindowVisibilityController()
+        self._keep_awake = win32_utils.KeepAwakeController()
+        self._audio_muter = TargetAudioMuteController()
+        self._audio_mute_failed_pid: Optional[int] = None
+        self._audio_mute_warned = False
         self._webhooks = WebhookNotifier(
             on_log=lambda m: self._dispatch_to_ui(lambda msg=m: self._append_log(msg))
         )
         self._reconnect = ReconnectMonitor(
             on_log=lambda m: self._dispatch_to_ui(lambda msg=m: self._append_log(msg)),
             on_relaunch=lambda r: self._dispatch_to_ui(lambda reason=r: self._on_reconnect_triggered(reason)),
+            on_policy_alert=lambda d: self._dispatch_to_ui(lambda dec=d: self._on_reconnect_policy_alert(dec)),
             is_target_hidden_fn=lambda: self._visibility_ctrl.is_hidden,
+            last_interval_getter=lambda: self._engine.last_interval_sec,
         )
 
         # Global hotkeys
@@ -862,6 +897,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
             old_tb.deleteLater()
 
         self._custom_title_bar = InstrumentTitleBar(self)
+        if self._is_custom_profile:
+            self._custom_title_bar.title_label.setText(f"Anti-AFK · {self._config_path.name}")
+            self._custom_title_bar.setToolTip(f"Profile: {self._config_path}")
         if FRAMELESS_AVAILABLE and hasattr(self, "setTitleBar"):
             self.setTitleBar(self._custom_title_bar)
         self._custom_title_bar.pin_toggled.connect(self._on_pin_toggled)
@@ -1361,6 +1399,19 @@ class AntiAfkWindow(_BaseFramelessWindow):
         hold_lbl.setProperty("rowLabel", True)
         layout.addWidget(self._make_row_widget(hold_lbl, hold_inputs, content))
 
+        self.anti_pattern_combo = QComboBox(content)
+        for prof_key, prof_label in _PROFILE_CHOICES:
+            self.anti_pattern_combo.addItem(prof_label, prof_key)
+        self.anti_pattern_combo.setMinimumWidth(156)
+        self.anti_pattern_combo.setToolTip(
+            "Varies safe OS-level action cadence and micro-delays per Roblox genre"
+        )
+        self.anti_pattern_combo.currentIndexChanged.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.anti_pattern_combo)
+        prof_lbl = QLabel("Anti-Pattern Profile", content)
+        prof_lbl.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(prof_lbl, self.anti_pattern_combo, content))
+
         self.safe_click_combo = QComboBox(content)
         self.safe_click_combo.addItems(["Cursor in Window", "Relative Point"])
         self.safe_click_combo.setMinimumWidth(156)
@@ -1659,6 +1710,31 @@ class AntiAfkWindow(_BaseFramelessWindow):
         lbl_vis.setProperty("rowLabel", True)
         layout.addWidget(self._make_row_widget(lbl_vis, vis_box, content))
 
+        # Overnight Mode
+        layout.addWidget(self._make_divider(content))
+        layout.addWidget(self._make_section_label("Overnight Mode", content))
+
+        self.keep_awake_toggle = ToggleSwitch(content)
+        self.keep_awake_toggle.toggled.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.keep_awake_toggle)
+        lbl_awake = QLabel("Keep PC awake while running (prevent sleep)", content)
+        lbl_awake.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(lbl_awake, self.keep_awake_toggle, content))
+
+        self.fullscreen_guard_toggle = ToggleSwitch(content)
+        self.fullscreen_guard_toggle.toggled.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.fullscreen_guard_toggle)
+        lbl_fsg = QLabel("Pause auto-focus when another app is fullscreen", content)
+        lbl_fsg.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(lbl_fsg, self.fullscreen_guard_toggle, content))
+
+        self.mute_audio_toggle = ToggleSwitch(content)
+        self.mute_audio_toggle.toggled.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.mute_audio_toggle)
+        lbl_mute = QLabel("Mute target Roblox audio while running", content)
+        lbl_mute.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(lbl_mute, self.mute_audio_toggle, content))
+
         layout.addStretch(1)
         return scroll
 
@@ -1724,6 +1800,16 @@ class AntiAfkWindow(_BaseFramelessWindow):
         hb_lbl.setProperty("rowLabel", True)
         layout.addWidget(self._make_row_widget(hb_lbl, hb_box, content))
 
+        self.wh_hb_snapshot_toggle = ToggleSwitch(content)
+        self.wh_hb_snapshot_toggle.setToolTip(
+            "Opt-in: attach an in-memory downscaled JPEG of the Roblox client area to heartbeat webhooks. "
+            "Skips cleanly if Roblox is hidden or minimized."
+        )
+        self.wh_hb_snapshot_toggle.toggled.connect(self._on_config_edited)
+        hb_snap_lbl = QLabel("Heartbeat Snapshot (target window, opt-in)", content)
+        hb_snap_lbl.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(hb_snap_lbl, self.wh_hb_snapshot_toggle, content))
+
         # Auto-Reconnect (Beta, Default OFF)
         layout.addWidget(self._make_divider(content))
         layout.addWidget(self._make_section_label("Auto-Reconnect (Beta · Default Off)", content))
@@ -1760,6 +1846,21 @@ class AntiAfkWindow(_BaseFramelessWindow):
         crop_lbl = QLabel("Optional disconnect-banner crop check", content)
         crop_lbl.setProperty("rowLabel", True)
         layout.addWidget(self._make_row_widget(crop_lbl, crop_box, content))
+
+        self.disconnect_mode_combo = QComboBox(content)
+        self.disconnect_mode_combo.setFixedWidth(185)
+        self.disconnect_mode_combo.addItem("Crop Template", "crop")
+        self.disconnect_mode_combo.addItem("Error-Code OCR (auto-fallback)", "ocr")
+        self.disconnect_mode_combo.setToolTip(
+            "Crop Template compares a saved disconnect banner crop. "
+            "Error-Code OCR parses Roblox error codes (277/279/264/278/267) when an OCR backend is available, "
+            "and falls back to Crop Template otherwise."
+        )
+        self.disconnect_mode_combo.currentIndexChanged.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.disconnect_mode_combo)
+        det_mode_lbl = QLabel("Disconnect Detection Mode", content)
+        det_mode_lbl.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(det_mode_lbl, self.disconnect_mode_combo, content))
 
         cap_box = QWidget(content)
         cap_h = QHBoxLayout(cap_box)
@@ -1948,6 +2049,36 @@ class AntiAfkWindow(_BaseFramelessWindow):
         lbl_us.setProperty("rowLabel", True)
         layout.addWidget(self._make_row_widget(lbl_us, us_box, content))
 
+        sd_box = QWidget(content)
+        sd_h = QHBoxLayout(sd_box)
+        sd_h.setContentsMargins(0, 0, 0, 0)
+        sd_h.setSpacing(6)
+        self.smart_defer_min_edit = QLineEdit(sd_box)
+        self.smart_defer_min_edit.setFixedWidth(44)
+        self.smart_defer_min_edit.setToolTip("Minimum short defer delay (10–300s)")
+        self.smart_defer_min_edit.textChanged.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.smart_defer_min_edit)
+        sd_h.addWidget(self.smart_defer_min_edit)
+        sd_dash = QLabel("–", sd_box)
+        sd_dash.setProperty("mutedNote", True)
+        sd_h.addWidget(sd_dash)
+        self.smart_defer_max_edit = QLineEdit(sd_box)
+        self.smart_defer_max_edit.setFixedWidth(44)
+        self.smart_defer_max_edit.setToolTip("Maximum short defer delay (10–300s)")
+        self.smart_defer_max_edit.textChanged.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.smart_defer_max_edit)
+        sd_h.addWidget(self.smart_defer_max_edit)
+        sd_s = QLabel("s", sd_box)
+        sd_s.setProperty("mutedNote", True)
+        sd_h.addWidget(sd_s)
+        self.smart_defer_toggle = ToggleSwitch(sd_box)
+        self.smart_defer_toggle.toggled.connect(self._on_config_edited)
+        self._lockable_widgets.append(self.smart_defer_toggle)
+        sd_h.addWidget(self.smart_defer_toggle)
+        lbl_sd = QLabel("Smart defer retry (short defer instead of full reset)", content)
+        lbl_sd.setProperty("rowLabel", True)
+        layout.addWidget(self._make_row_widget(lbl_sd, sd_box, content))
+
         self.hotkey_tip_label = QLabel(
             "Tip: Press F8 anytime to toggle without Alt-Tabbing.", content
         )
@@ -2009,6 +2140,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self.hold_max_edit.setText(f"{cfg.hold_max:.2f}")
             self._highlight_active_preset(cfg.interval_min, cfg.interval_max)
 
+            idx_prof = self.anti_pattern_combo.findData(cfg.anti_pattern_profile)
+            self.anti_pattern_combo.setCurrentIndex(idx_prof if idx_prof >= 0 else 0)
+
             self.safe_click_combo.setCurrentIndex(
                 1 if cfg.safe_click_mode == "relative_coord" else 0
             )
@@ -2030,6 +2164,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self.ram_interval_edit.setText(str(cfg.ram_clean_interval_sec))
             self.ram_threshold_edit.setText(str(cfg.ram_clean_threshold_mb))
             self.hide_hk_edit.setText(cfg.hide_window_hotkey)
+            self.keep_awake_toggle.setChecked(cfg.keep_awake_enabled)
+            self.fullscreen_guard_toggle.setChecked(cfg.fullscreen_guard_enabled)
+            self.mute_audio_toggle.setChecked(cfg.mute_target_audio)
 
             # Alerts
             self.webhook_url_edit.setText(cfg.webhook_url)
@@ -2040,10 +2177,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self.wh_macro_cb.setChecked(cfg.webhook_macro)
             self.wh_hb_toggle.setChecked(cfg.webhook_heartbeat_enabled)
             self.wh_hb_min_edit.setText(str(cfg.webhook_heartbeat_minutes))
+            self.wh_hb_snapshot_toggle.setChecked(cfg.webhook_heartbeat_snapshot)
 
             self.reconnect_toggle.setChecked(cfg.reconnect_enabled)
             self.reconnect_url_edit.setText(cfg.reconnect_url)
             self.reconnect_crop_toggle.setChecked(cfg.reconnect_use_crop)
+            idx_det = self.disconnect_mode_combo.findData(cfg.disconnect_detection_mode)
+            self.disconnect_mode_combo.setCurrentIndex(idx_det if idx_det >= 0 else 0)
             self.reconnect_retries_edit.setText(str(cfg.reconnect_max_retries))
             self.reconnect_window_edit.setText(str(cfg.reconnect_window_minutes))
             self._update_reconnect_url_indicator()
@@ -2078,6 +2218,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self.auto_focus_toggle.setChecked(cfg.auto_focus_target)
             self.user_safe_toggle.setChecked(cfg.user_safe_enabled)
             self.user_safe_idle_edit.setText(str(cfg.user_safe_idle_sec))
+            self.smart_defer_toggle.setChecked(cfg.smart_defer_enabled)
+            self.smart_defer_min_edit.setText(str(cfg.smart_defer_min_sec))
+            self.smart_defer_max_edit.setText(str(cfg.smart_defer_max_sec))
             self.failsafe_toggle.setChecked(cfg.failsafe)
             self.tray_toggle.setChecked(cfg.minimize_to_tray)
             self.start_min_toggle.setChecked(cfg.start_minimized)
@@ -2146,6 +2289,14 @@ class AntiAfkWindow(_BaseFramelessWindow):
             user_safe_idle_sec=_parse_int(
                 self.user_safe_idle_edit, self._config.user_safe_idle_sec, "User-safe idle"
             ),
+            smart_defer_enabled=self.smart_defer_toggle.isChecked(),
+            smart_defer_min_sec=_parse_int(
+                self.smart_defer_min_edit, self._config.smart_defer_min_sec, "Min smart defer"
+            ),
+            smart_defer_max_sec=_parse_int(
+                self.smart_defer_max_edit, self._config.smart_defer_max_sec, "Max smart defer"
+            ),
+            anti_pattern_profile=str(self.anti_pattern_combo.currentData() or "standard"),
             hotkey=self._config.hotkey,
             hide_window_hotkey=self._config.hide_window_hotkey,
             macro_record_hotkey=self._config.macro_record_hotkey,
@@ -2166,6 +2317,9 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 self.ram_threshold_edit, self._config.ram_clean_threshold_mb, "RAM threshold"
             ),
             cpu_limit_percent=self._config.cpu_limit_percent,
+            keep_awake_enabled=self.keep_awake_toggle.isChecked(),
+            fullscreen_guard_enabled=self.fullscreen_guard_toggle.isChecked(),
+            mute_target_audio=self.mute_audio_toggle.isChecked(),
             active_macro_name=selected_macro,
             macro_trigger_mode=self.macro_trigger_combo.currentText() or "Off",
             macro_interval_sec=_parse_int(
@@ -2181,9 +2335,11 @@ class AntiAfkWindow(_BaseFramelessWindow):
             webhook_heartbeat_minutes=_parse_int(
                 self.wh_hb_min_edit, self._config.webhook_heartbeat_minutes, "Heartbeat interval"
             ),
+            webhook_heartbeat_snapshot=self.wh_hb_snapshot_toggle.isChecked(),
             reconnect_enabled=self.reconnect_toggle.isChecked(),
             reconnect_url=self.reconnect_url_edit.text().strip(),
             reconnect_use_crop=self.reconnect_crop_toggle.isChecked(),
+            disconnect_detection_mode=str(self.disconnect_mode_combo.currentData() or "crop"),
             reconnect_max_retries=_parse_int(
                 self.reconnect_retries_edit, self._config.reconnect_max_retries, "Max retries"
             ),
@@ -2218,13 +2374,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
             if log_warning and not self._invalid_config_warned:
                 self._invalid_config_warned = True
                 self._append_log(
-                    f"Skipped saving config.json (invalid settings: {errors[0]})."
+                    f"Skipped saving {self._config_path.name} (invalid settings: {errors[0]})."
                 )
             return False
         self._invalid_config_warned = False
         if not save_config(target_cfg, self._config_path):
             if log_warning:
-                self._append_log("Warning: could not write config.json.")
+                self._append_log(f"Warning: could not write {self._config_path.name}.")
             return False
         return True
 
@@ -2317,6 +2473,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
             return
         if not self._visibility_ctrl.is_hidden and self.hide_toggle_btn.text() != "Hide Game":
             self.hide_toggle_btn.setText("Hide Game")
+        self._sync_hidden_target_warning(restore_visual=True)
 
         if self._cpu_limiter.reap_if_exited():
             self._cpu_failed_pid = None
@@ -2342,29 +2499,82 @@ class AntiAfkWindow(_BaseFramelessWindow):
 
         if info is None:
             self._cpu_failed_pid = None
-        elif (
-            self._cpu_armed
-            and self._config.cpu_limit_percent > 0
-            and self._cpu_limiter.active_percent == 0
-            and self._cpu_failed_pid != info.pid
-        ):
-            expected_proc = info.process_name or (
-                self._config.target_process if self._config.target_mode == "process" else None
-            )
-            res = self._cpu_limiter.apply_limit(
-                info.pid, self._config.cpu_limit_percent, expected_process_name=expected_proc
-            )
-            if res.ok:
-                self._cpu_failed_pid = None
-                self._highlight_cpu_preset(self._config.cpu_limit_percent)
-                self._set_cpu_status(res.message, is_error=False)
-            else:
-                self._cpu_failed_pid = info.pid
-                self._highlight_cpu_preset(self._cpu_limiter.active_percent)
-                self._set_cpu_status(res.message, is_error=True)
-            self._append_log(res.message)
+            if self._audio_muter.muted_pid is not None:
+                self._audio_muter.restore()
+            self._audio_mute_failed_pid = None
+            self._audio_mute_warned = False
+        else:
+            if (
+                self._cpu_armed
+                and self._config.cpu_limit_percent > 0
+                and self._cpu_limiter.active_percent == 0
+                and self._cpu_failed_pid != info.pid
+            ):
+                expected_proc = info.process_name or (
+                    self._config.target_process if self._config.target_mode == "process" else None
+                )
+                res = self._cpu_limiter.apply_limit(
+                    info.pid, self._config.cpu_limit_percent, expected_process_name=expected_proc
+                )
+                if res.ok:
+                    self._cpu_failed_pid = None
+                    self._highlight_cpu_preset(self._config.cpu_limit_percent)
+                    self._set_cpu_status(res.message, is_error=False)
+                else:
+                    self._cpu_failed_pid = info.pid
+                    self._highlight_cpu_preset(self._cpu_limiter.active_percent)
+                    self._set_cpu_status(res.message, is_error=True)
+                self._append_log(res.message)
+
+            if (
+                self._engine.is_running
+                and self._config.mute_target_audio
+                and self._audio_muter.muted_pid != info.pid
+                and self._audio_mute_failed_pid != info.pid
+            ):
+                self._apply_target_audio_mute(info, log_not_found=False)
 
         self._render_stats_line()
+
+    def _apply_target_audio_mute(self, info, *, log_not_found: bool = False) -> None:
+        """Apply per-PID WASAPI audio mute gracefully without ever blocking Anti-AFK."""
+        res = self._audio_muter.mute_pid(info.pid)
+        if res.ok:
+            self._audio_mute_failed_pid = None
+            self._audio_mute_warned = False
+            if res.prior_muted:
+                self._append_log(
+                    f"Target PID {info.pid} audio already muted (will remain muted on stop)."
+                )
+            else:
+                self._append_log(res.message)
+            return
+
+        if not res.found_session and "no active wasapi audio session" in res.message.lower():
+            if log_not_found and not self._audio_mute_warned:
+                self._audio_mute_warned = True
+                self._append_log(f"Audio mute waiting: {res.message}")
+            return
+
+        self._audio_mute_failed_pid = info.pid
+        if not self._audio_mute_warned:
+            self._audio_mute_warned = True
+            self._append_log(f"Warning: {res.message}")
+
+    def _release_overnight_guards(self, *, log_restore: bool = False) -> None:
+        """Release per-thread keep-awake and restore target PID audio mute on the UI main thread."""
+        try:
+            self._keep_awake.disable()
+        except Exception:
+            pass
+        self._audio_mute_failed_pid = None
+        self._audio_mute_warned = False
+        try:
+            res = self._audio_muter.restore()
+            if log_restore and res.pid > 0:
+                self._append_log(res.message)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Actions & Macros helpers
@@ -2703,9 +2913,10 @@ class AntiAfkWindow(_BaseFramelessWindow):
                         macro_copy, cancel_ev, target_hwnd=hwnd
                     )
                 finally:
-                    if prev_hwnd:
+                    if prev_hwnd and hwnd:
                         try:
-                            win32_utils.focus_window(prev_hwnd)
+                            if win32_utils.get_foreground_hwnd() == hwnd:
+                                win32_utils.focus_window(prev_hwnd)
                         except Exception:
                             pass
                     with self._macro_run_lock:
@@ -2932,11 +3143,39 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._schedule_autosave()
         self._append_log(f"Hide-window hotkey: {msg}")
 
+    def _sync_hidden_target_warning(self, *, restore_visual: bool = False) -> None:
+        """Show and log a single warning while the target is hidden and Anti-AFK is running (no auto-unhide)."""
+        is_error = (
+            self._last_visual_state == EngineState.ERROR
+            or self._engine.state == EngineState.ERROR
+        )
+        active_hidden = (
+            self._visibility_ctrl.is_hidden
+            and self._engine.is_running
+            and not is_error
+            and self._last_visual_state != EngineState.STOPPING
+        )
+        if active_hidden:
+            if not self._hidden_afk_warned:
+                self._hidden_afk_warned = True
+                self._append_log(f"Warning: {_HIDDEN_TARGET_WARNING_TEXT}.")
+            self.state_caption.setText(_HIDDEN_TARGET_WARNING_TEXT)
+            self.state_caption.setStyleSheet(
+                f"color: {STATUS_COLORS['waiting_focus']}; font-size: 12px;"
+            )
+            return
+
+        was_warned = self._hidden_afk_warned
+        self._hidden_afk_warned = False
+        if restore_visual and was_warned and not is_error:
+            self._set_status_visual(self._last_visual_state, self._last_visual_detail)
+
     def toggle_target_window_visibility(self) -> None:
         if self._visibility_ctrl.is_hidden:
             if self._visibility_ctrl.restore_window():
                 self.hide_toggle_btn.setText("Hide Game")
                 self._append_log("Restored target Roblox window.")
+                self._sync_hidden_target_warning(restore_visual=True)
             return
         info = self._get_current_target_info()
         if info is None:
@@ -2951,11 +3190,13 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 )
             else:
                 self._append_log("Hid target Roblox window safely (auto-restores on quit).")
+            self._sync_hidden_target_warning()
 
     def _recover_hidden_target_windows(self) -> None:
         if self._visibility_ctrl.restore_if_hidden():
             self.hide_toggle_btn.setText("Hide Game")
             self._append_log("Recovered 1 hidden target window(s).")
+            self._sync_hidden_target_warning(restore_visual=True)
             return
         restored = restore_orphaned_hidden_windows(
             self._config.target_mode,
@@ -2966,6 +3207,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._append_log(f"Recovered {restored} hidden target window(s).")
         else:
             self._append_log("No hidden target Roblox windows found.")
+        self._sync_hidden_target_warning(restore_visual=True)
 
     # ------------------------------------------------------------------
     # Alerts tab helpers (Webhooks & Beta Reconnect)
@@ -2994,11 +3236,18 @@ class AntiAfkWindow(_BaseFramelessWindow):
             return
         uptime, sent, skipped = self._engine.stats
         ram_str = f"{self._last_ram_mb:.1f} MB" if self._last_ram_mb else "N/A"
+        attachment: Optional[tuple[bytes, str, str]] = None
+        if self._config.webhook_heartbeat_snapshot:
+            attachment = capture_target_snapshot_bytes(
+                self._get_current_target_hwnd(),
+                is_hidden=self._visibility_ctrl.is_hidden,
+            )
         self._webhooks.notify(
             self._config.webhook_url,
             "heartbeat",
             "Session Heartbeat",
             f"Uptime `{format_uptime(uptime)}` · Sent `{sent}` · Skipped `{skipped}` · RAM `{ram_str}`",
+            attachment=attachment,
         )
 
     def _on_reconnect_url_changed(self, *_args) -> None:
@@ -3024,6 +3273,17 @@ class AntiAfkWindow(_BaseFramelessWindow):
             return
         _ok, msg = capture_disconnect_reference_crop(hwnd, self._disconnect_crop_path)
         self._append_log(msg)
+
+    def _on_reconnect_policy_alert(self, decision: DisconnectPolicyDecision) -> None:
+        if self._closing:
+            return
+        if self._config.webhook_reconnect:
+            self._webhooks.notify(
+                self._config.webhook_url,
+                "reconnect",
+                decision.title,
+                decision.message,
+            )
 
     def _on_reconnect_triggered(self, reason: str) -> None:
         if self._config.webhook_reconnect:
@@ -3290,12 +3550,14 @@ class AntiAfkWindow(_BaseFramelessWindow):
         if self._engine.is_running:
             self.toggle_btn.setEnabled(False)
             self.toggle_btn_text.setText("Stopping...")
+            self._hidden_afk_warned = False
             self._cpu_armed = False
             self._cpu_failed_pid = None
             self._cancel_active_macro(wait=False)
             self._reconnect.stop()
             if self._cpu_limiter.active_percent > 0:
                 self._reset_cpu_limiter_ui(clear_config=False, log_result=True)
+            self._release_overnight_guards(log_restore=True)
             self._engine.stop(wait=False)
             return
 
@@ -3352,6 +3614,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
                         target_process=cfg.target_process,
                         target_title=cfg.target_title,
                         use_crop_check=cfg.reconnect_use_crop,
+                        detection_mode=cfg.disconnect_detection_mode,
                         crop_path=self._disconnect_crop_path,
                         max_retries=cfg.reconnect_max_retries,
                         window_minutes=cfg.reconnect_window_minutes,
@@ -3360,6 +3623,15 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 self._append_log(rc_msg)
                 if not rc_ok:
                     raise RuntimeError(rc_msg)
+            if cfg.keep_awake_enabled:
+                if self._keep_awake.enable():
+                    self._append_log("Keep-awake active (system sleep prevented while running).")
+            if cfg.mute_target_audio:
+                self._audio_mute_failed_pid = None
+                self._audio_mute_warned = False
+                info_audio = self._get_current_target_info()
+                if info_audio is not None:
+                    self._apply_target_audio_mute(info_audio, log_not_found=True)
             self._sync_background_timers()
             if cfg.webhook_session:
                 self._session_webhook_started = True
@@ -3369,10 +3641,15 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     "Anti-AFK Started",
                     f"Target: `{cfg.target_process if cfg.target_mode == 'process' else cfg.target_title}`",
                 )
+            if self._last_visual_state in (EngineState.IDLE, EngineState.ERROR):
+                self._last_visual_state = EngineState.RUNNING
+                self._last_visual_detail = ""
+            self._sync_hidden_target_warning()
         except Exception as exc:
             # Roll back partial start cleanly without overwriting ERROR or firing a spurious Stopped webhook
             self._suppress_idle_visual_on_rollback = engine_started
             self._session_webhook_started = False
+            self._hidden_afk_warned = False
             self._cpu_armed = False
             self._cpu_failed_pid = None
             try:
@@ -3392,6 +3669,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     self._reset_cpu_limiter_ui(clear_config=False, log_result=False)
             except Exception:
                 pass
+            self._release_overnight_guards(log_restore=False)
             self._heartbeat_timer.stop()
             self._macro_interval_timer.stop()
             self._set_controls_locked(False)
@@ -3436,25 +3714,30 @@ class AntiAfkWindow(_BaseFramelessWindow):
                     EngineState.STOPPING,
                 ):
                     return
-                if event.state == EngineState.IDLE:
+                if event.state in (EngineState.IDLE, EngineState.ERROR):
                     self._suppress_idle_visual_on_rollback = False
-                    self._set_controls_locked(False)
-                    self._reconnect.stop()
-                    self._heartbeat_timer.stop()
-                    self._macro_interval_timer.stop()
-                    self.countdown_label.setText("00:00")
-                    self.progress_bar.setValue(0)
-                    self.progress_bar.setProperty("idle", True)
-                    self._refresh_style(self.progress_bar)
-                    return
+                    if event.state == EngineState.IDLE:
+                        self._hidden_afk_warned = False
+                        self._release_overnight_guards(log_restore=False)
+                        self._set_controls_locked(False)
+                        self._reconnect.stop()
+                        self._heartbeat_timer.stop()
+                        self._macro_interval_timer.stop()
+                        self.countdown_label.setText("00:00")
+                        self.progress_bar.setValue(0)
+                        self.progress_bar.setProperty("idle", True)
+                        self._refresh_style(self.progress_bar)
+                        return
 
             self._set_status_visual(event.state, event.detail)
             self._tray.update_state(event.state)
             self._mini_overlay.update_state(event.state)
 
             if event.state in (EngineState.IDLE, EngineState.ERROR):
+                self._hidden_afk_warned = False
                 self._cpu_armed = False
                 self._cpu_failed_pid = None
+                self._release_overnight_guards(log_restore=False)
                 self._set_controls_locked(False)
                 self._reconnect.stop()
                 if self._cpu_limiter.active_percent > 0:
@@ -3476,11 +3759,14 @@ class AntiAfkWindow(_BaseFramelessWindow):
                 else:
                     self._session_webhook_started = False
             elif event.state == EngineState.STOPPING:
+                self._hidden_afk_warned = False
                 self.toggle_btn.setEnabled(False)
                 self.toggle_btn_text.setText("Stopping...")
-            elif event.state == EngineState.RUNNING:
-                self.progress_bar.setProperty("idle", False)
-                self._refresh_style(self.progress_bar)
+            elif event.state in (EngineState.RUNNING, EngineState.WAITING_FOCUS):
+                if event.state == EngineState.RUNNING:
+                    self.progress_bar.setProperty("idle", False)
+                    self._refresh_style(self.progress_bar)
+                self._sync_hidden_target_warning()
 
         elif isinstance(event, CountdownEvent):
             mmss = format_mmss(event.remaining_sec)
@@ -3511,6 +3797,8 @@ class AntiAfkWindow(_BaseFramelessWindow):
             pass
 
     def _set_status_visual(self, state: EngineState, detail: str = "") -> None:
+        self._last_visual_state = state
+        self._last_visual_detail = detail
         labels = {
             EngineState.IDLE: ("Idle", "Idle · Ready to run", STATUS_COLORS["idle"]),
             EngineState.RUNNING: ("Running", "Next action countdown", STATUS_COLORS["running"]),
@@ -3530,6 +3818,12 @@ class AntiAfkWindow(_BaseFramelessWindow):
         caption = detail if (detail and state in (EngineState.WAITING_FOCUS, EngineState.ERROR)) else caption_default
         if state == EngineState.IDLE and detail and detail != "Idle":
             caption = detail
+        if state in (EngineState.RUNNING, EngineState.WAITING_FOCUS) and self._visibility_ctrl.is_hidden:
+            self.state_caption.setText(_HIDDEN_TARGET_WARNING_TEXT)
+            self.state_caption.setStyleSheet(
+                f"color: {STATUS_COLORS['waiting_focus']}; font-size: 12px;"
+            )
+            return
         self.state_caption.setText(caption)
         if state in (EngineState.WAITING_FOCUS, EngineState.ERROR):
             self.state_caption.setStyleSheet(f"color: {color}; font-size: 12px;")
@@ -3731,6 +4025,7 @@ class AntiAfkWindow(_BaseFramelessWindow):
             self._cpu_limiter.close()
         except Exception:
             pass
+        self._release_overnight_guards(log_restore=False)
         try:
             self._visibility_ctrl.restore_if_hidden()
         except Exception:

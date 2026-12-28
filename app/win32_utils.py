@@ -5,10 +5,12 @@ from __future__ import annotations
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass
+import hashlib
 import os
+from pathlib import Path
 import sys
 import threading
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -66,6 +68,22 @@ SWP_NOZORDER = 0x0004
 SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 SW_RESTORE = 9
+
+# Keep-Awake (SetThreadExecutionState) — system awake only, never display
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_CONTINUOUS = 0x80000000
+
+# Fullscreen App Guard (SHQueryUserNotificationState)
+QUNS_NOT_PRESENT = 1
+QUNS_BUSY = 2
+QUNS_RUNNING_D3D_FULL_SCREEN = 3
+QUNS_PRESENTATION_MODE = 4
+QUNS_ACCEPTS_NOTIFICATIONS = 5
+QUNS_QUIET_TIME = 6
+QUNS_APP = 7
+FULLSCREEN_BLOCK_STATES: frozenset[int] = frozenset(
+    {QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE}
+)
 
 # DPI awareness
 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
@@ -139,6 +157,10 @@ class _POINT(ctypes.Structure):
 if IS_WINDOWS:
     _user32 = ctypes.WinDLL("user32", use_last_error=True)
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    try:
+        _shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    except Exception:
+        _shell32 = None
 
     WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -281,11 +303,19 @@ if IS_WINDOWS:
     _kernel32.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, ctypes.c_wchar_p)
     _kernel32.CreateMutexW.restype = wintypes.HANDLE
 
+    _kernel32.SetThreadExecutionState.argtypes = (wintypes.DWORD,)
+    _kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+    if _shell32 is not None:
+        _shell32.SHQueryUserNotificationState.argtypes = (ctypes.POINTER(ctypes.c_int),)
+        _shell32.SHQueryUserNotificationState.restype = ctypes.c_long
+
     _REAL_USER32 = _user32
 else:
     _user32 = None
     _REAL_USER32 = None
     _kernel32 = None
+    _shell32 = None
 
 
 def set_dpi_awareness() -> None:
@@ -313,13 +343,133 @@ def set_dpi_awareness() -> None:
         pass
 
 
+def get_user_notification_state(shell32_backend: Any = None) -> Optional[int]:
+    """Query Windows SHQueryUserNotificationState; returns QUNS_* int or None."""
+    mod = shell32_backend if shell32_backend is not None else _shell32
+    if mod is None:
+        return None
+    fn = getattr(mod, "SHQueryUserNotificationState", None)
+    if not callable(fn):
+        return None
+    state = ctypes.c_int(0)
+    try:
+        hr = int(fn(ctypes.byref(state)))
+        if hr == 0:
+            return int(state.value)
+    except Exception:
+        pass
+    return None
+
+
+def is_fullscreen_app_busy(shell32_backend: Any = None) -> bool:
+    """Return True if Windows reports QUNS_BUSY, D3D fullscreen, or presentation mode."""
+    state = get_user_notification_state(shell32_backend=shell32_backend)
+    return state in FULLSCREEN_BLOCK_STATES
+
+
+class KeepAwakeController:
+    """Per-thread SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) controller.
+
+    Must be enabled and disabled on the SAME persistent thread (e.g. the Qt UI main thread)
+    because SetThreadExecutionState state is scoped to the calling thread.
+    Never sets ES_DISPLAY_REQUIRED.
+    """
+
+    def __init__(self, *, set_execution_state_fn: Any = None) -> None:
+        self._set_state_fn = set_execution_state_fn
+        self._active = False
+        self._owner_thread_id: Optional[int] = None
+
+    @property
+    def is_active(self) -> bool:
+        return self._active
+
+    @property
+    def owner_thread_id(self) -> Optional[int]:
+        return self._owner_thread_id
+
+    def _get_fn(self) -> Any:
+        if self._set_state_fn is not None:
+            return self._set_state_fn
+        if IS_WINDOWS and _kernel32 is not None:
+            return _kernel32.SetThreadExecutionState
+        return None
+
+    def enable(self) -> bool:
+        """Prevent system sleep (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) on the current thread."""
+        if self._active:
+            return True
+        fn = self._get_fn()
+        if not callable(fn):
+            return False
+        try:
+            prev = fn(wintypes.DWORD(ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
+            if prev:
+                self._active = True
+                self._owner_thread_id = threading.get_ident()
+                return True
+        except Exception:
+            pass
+        return False
+
+    def disable(self) -> bool:
+        """Clear keep-awake flag (ES_CONTINUOUS) on the current thread."""
+        if not self._active:
+            return True
+        fn = self._get_fn()
+        self._active = False
+        self._owner_thread_id = None
+        if not callable(fn):
+            return False
+        try:
+            prev = fn(wintypes.DWORD(ES_CONTINUOUS))
+            return bool(prev)
+        except Exception:
+            return False
+
+
+DEFAULT_INSTANCE_MUTEX_NAME = "Local\\RobloxAntiAFK_SingleInstance_v2"
+
+
+def build_instance_mutex_name(
+    config_path: Optional[Path | str] = None,
+    *,
+    default_config_path: Optional[Path | str] = None,
+) -> str:
+    """Return the single-instance mutex name scoped to config_path.
+
+    Preserves the exact default mutex name when config_path is omitted or resolves
+    to the same normalized path as default_config_path; derives a deterministic
+    SHA-256 suffix for any distinct custom profile path.
+    """
+    if config_path is None:
+        return DEFAULT_INSTANCE_MUTEX_NAME
+
+    norm_cfg = os.path.normcase(str(Path(config_path).resolve(strict=False)))
+    if default_config_path is None:
+        from app.config import get_default_config_path
+
+        default_config_path = get_default_config_path()
+    norm_default = os.path.normcase(str(Path(default_config_path).resolve(strict=False)))
+
+    if norm_cfg == norm_default:
+        return DEFAULT_INSTANCE_MUTEX_NAME
+
+    digest = hashlib.sha256(norm_cfg.encode("utf-8")).hexdigest()[:16]
+    return f"{DEFAULT_INSTANCE_MUTEX_NAME}_{digest}"
+
+
 class SingleInstanceGuard:
     """Named Windows mutex preventing duplicate instances of the app."""
 
-    def __init__(self, mutex_name: str = "Local\\RobloxAntiAFK_SingleInstance_v2") -> None:
+    def __init__(self, mutex_name: str = DEFAULT_INSTANCE_MUTEX_NAME) -> None:
         self._mutex_name = mutex_name
         self._handle: Optional[int] = None
         self.already_running = False
+
+    @property
+    def mutex_name(self) -> str:
+        return self._mutex_name
 
     def acquire(self) -> bool:
         """Attempt to claim the mutex. Returns True if this is the primary instance."""

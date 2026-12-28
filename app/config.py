@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 from typing import Any, Callable, Optional
@@ -47,6 +48,15 @@ MAX_FROST_TINT = 0.90
 DEFAULT_FROST_TINT = 0.60
 MIN_HEARTBEAT_MIN = 5
 MAX_HEARTBEAT_MIN = 1440
+MIN_SMART_DEFER_SEC = 10
+MAX_SMART_DEFER_SEC = 300
+ANTI_PATTERN_PROFILES: tuple[str, ...] = (
+    "standard",
+    "static_trading",
+    "simulator",
+    "obby_platformer",
+)
+DISCONNECT_DETECTION_MODES: tuple[str, ...] = ("crop", "ocr")
 
 INTERVAL_PRESETS: tuple[tuple[str, int, int], ...] = (
     ("5-8s", 5, 8),
@@ -145,6 +155,10 @@ class AppConfig:
     auto_focus_target: bool = False
     user_safe_enabled: bool = False
     user_safe_idle_sec: int = 15
+    smart_defer_enabled: bool = True
+    smart_defer_min_sec: int = 30
+    smart_defer_max_sec: int = 60
+    anti_pattern_profile: str = "standard"
     hotkey: str = "F8"
     hide_window_hotkey: str = ""
     macro_record_hotkey: str = "Ctrl+Shift+R"
@@ -162,6 +176,10 @@ class AppConfig:
     ram_clean_interval_sec: int = 300
     ram_clean_threshold_mb: int = 750
     cpu_limit_percent: int = 0
+    # Overnight Mode
+    keep_awake_enabled: bool = False
+    fullscreen_guard_enabled: bool = True
+    mute_target_audio: bool = False
     # Macros
     active_macro_name: str = ""
     macro_trigger_mode: str = "Off"
@@ -175,10 +193,12 @@ class AppConfig:
     webhook_macro: bool = False
     webhook_heartbeat_enabled: bool = False
     webhook_heartbeat_minutes: int = 30
+    webhook_heartbeat_snapshot: bool = False
     # Beta Reconnect Monitor (default OFF)
     reconnect_enabled: bool = False
     reconnect_url: str = ""
     reconnect_use_crop: bool = False
+    disconnect_detection_mode: str = "crop"
     reconnect_max_retries: int = 3
     reconnect_window_minutes: int = 15
 
@@ -332,6 +352,43 @@ class AppConfig:
             or not (1 <= self.user_safe_idle_sec <= 600)
         ):
             errors.append("User-safe idle threshold must be between 1 and 600 seconds.")
+        if not isinstance(self.smart_defer_enabled, bool):
+            errors.append("Smart defer enabled must be a boolean.")
+        if not isinstance(self.smart_defer_min_sec, int) or isinstance(
+            self.smart_defer_min_sec, bool
+        ):
+            errors.append("Minimum smart defer must be an integer.")
+        if not isinstance(self.smart_defer_max_sec, int) or isinstance(
+            self.smart_defer_max_sec, bool
+        ):
+            errors.append("Maximum smart defer must be an integer.")
+        if (
+            isinstance(self.smart_defer_min_sec, int)
+            and not isinstance(self.smart_defer_min_sec, bool)
+            and isinstance(self.smart_defer_max_sec, int)
+            and not isinstance(self.smart_defer_max_sec, bool)
+        ):
+            if not (MIN_SMART_DEFER_SEC <= self.smart_defer_min_sec <= MAX_SMART_DEFER_SEC):
+                errors.append(
+                    f"Minimum smart defer must be between {MIN_SMART_DEFER_SEC} and {MAX_SMART_DEFER_SEC} seconds."
+                )
+            if not (MIN_SMART_DEFER_SEC <= self.smart_defer_max_sec <= MAX_SMART_DEFER_SEC):
+                errors.append(
+                    f"Maximum smart defer must be between {MIN_SMART_DEFER_SEC} and {MAX_SMART_DEFER_SEC} seconds."
+                )
+            if self.smart_defer_min_sec > self.smart_defer_max_sec:
+                errors.append("Minimum smart defer cannot be greater than maximum smart defer.")
+        if (
+            not isinstance(self.anti_pattern_profile, str)
+            or self.anti_pattern_profile not in ANTI_PATTERN_PROFILES
+        ):
+            errors.append(f"Invalid anti-pattern profile: '{self.anti_pattern_profile}'.")
+        if not isinstance(self.keep_awake_enabled, bool):
+            errors.append("Keep-awake setting must be a boolean.")
+        if not isinstance(self.fullscreen_guard_enabled, bool):
+            errors.append("Fullscreen guard setting must be a boolean.")
+        if not isinstance(self.mute_target_audio, bool):
+            errors.append("Mute target audio setting must be a boolean.")
         if (
             not isinstance(self.ram_clean_interval_sec, int)
             or isinstance(self.ram_clean_interval_sec, bool)
@@ -365,6 +422,15 @@ class AppConfig:
         ):
             errors.append(
                 f"Webhook heartbeat interval must be between {MIN_HEARTBEAT_MIN} and {MAX_HEARTBEAT_MIN} minutes."
+            )
+        if not isinstance(self.webhook_heartbeat_snapshot, bool):
+            errors.append("Heartbeat snapshot setting must be a boolean.")
+        if (
+            not isinstance(self.disconnect_detection_mode, str)
+            or self.disconnect_detection_mode not in DISCONNECT_DETECTION_MODES
+        ):
+            errors.append(
+                f"Invalid disconnect detection mode: '{self.disconnect_detection_mode}'."
             )
         if (
             not isinstance(self.reconnect_max_retries, int)
@@ -410,6 +476,27 @@ class AppConfig:
                 return None
             return int(val)
 
+        def _strict_int(key: str, default: int) -> Any:
+            if key not in data:
+                return default
+            raw = data[key]
+            if isinstance(raw, bool):
+                return raw  # rejected by validate()
+            return int(raw)
+
+        def _strict_bool(key: str, default: bool) -> Any:
+            if key not in data:
+                return default
+            raw = data[key]
+            return raw if isinstance(raw, bool) else raw  # non-bool rejected by validate()
+
+        raw_profile = data.get("anti_pattern_profile", defaults.anti_pattern_profile)
+        profile_val: Any = raw_profile.strip().lower() if isinstance(raw_profile, str) else raw_profile
+        raw_detect_mode = data.get("disconnect_detection_mode", defaults.disconnect_detection_mode)
+        detect_mode_val: Any = (
+            raw_detect_mode.strip().lower() if isinstance(raw_detect_mode, str) else raw_detect_mode
+        )
+
         return cls(
             actions=actions,
             use_custom_key=bool(data.get("use_custom_key", defaults.use_custom_key)),
@@ -434,6 +521,16 @@ class AppConfig:
             user_safe_idle_sec=int(
                 data.get("user_safe_idle_sec", defaults.user_safe_idle_sec)
             ),
+            smart_defer_enabled=_strict_bool(
+                "smart_defer_enabled", defaults.smart_defer_enabled
+            ),
+            smart_defer_min_sec=_strict_int(
+                "smart_defer_min_sec", defaults.smart_defer_min_sec
+            ),
+            smart_defer_max_sec=_strict_int(
+                "smart_defer_max_sec", defaults.smart_defer_max_sec
+            ),
+            anti_pattern_profile=profile_val,
             hotkey=str(data.get("hotkey", defaults.hotkey)),
             hide_window_hotkey=str(
                 data.get("hide_window_hotkey", defaults.hide_window_hotkey)
@@ -468,6 +565,15 @@ class AppConfig:
                 if 0 < int(data.get("cpu_limit_percent", defaults.cpu_limit_percent)) < 20
                 else int(data.get("cpu_limit_percent", defaults.cpu_limit_percent))
             ),
+            keep_awake_enabled=_strict_bool(
+                "keep_awake_enabled", defaults.keep_awake_enabled
+            ),
+            fullscreen_guard_enabled=_strict_bool(
+                "fullscreen_guard_enabled", defaults.fullscreen_guard_enabled
+            ),
+            mute_target_audio=_strict_bool(
+                "mute_target_audio", defaults.mute_target_audio
+            ),
             active_macro_name=str(
                 data.get("active_macro_name", defaults.active_macro_name)
             ),
@@ -495,6 +601,9 @@ class AppConfig:
             webhook_heartbeat_minutes=int(
                 data.get("webhook_heartbeat_minutes", defaults.webhook_heartbeat_minutes)
             ),
+            webhook_heartbeat_snapshot=_strict_bool(
+                "webhook_heartbeat_snapshot", defaults.webhook_heartbeat_snapshot
+            ),
             reconnect_enabled=bool(
                 data.get("reconnect_enabled", defaults.reconnect_enabled)
             ),
@@ -502,6 +611,7 @@ class AppConfig:
             reconnect_use_crop=bool(
                 data.get("reconnect_use_crop", defaults.reconnect_use_crop)
             ),
+            disconnect_detection_mode=detect_mode_val,
             reconnect_max_retries=int(
                 data.get("reconnect_max_retries", defaults.reconnect_max_retries)
             ),
@@ -520,6 +630,18 @@ class ConfigLoadResult:
     warning: Optional[str] = None
 
 
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def get_default_config_path() -> Path:
     """Resolve config.json next to the script or frozen executable (never _MEIPASS)."""
     if getattr(sys, "frozen", False):
@@ -527,9 +649,94 @@ def get_default_config_path() -> Path:
     return Path(__file__).resolve().parent.parent / "config.json"
 
 
+def normalize_config_path_key(path: Path | str) -> str:
+    """Return a canonical, OS-case-normalized resolved path key for identity/mutex comparison."""
+    return os.path.normcase(str(Path(path).resolve(strict=False)))
+
+
+def is_default_config_path(
+    config_path: Path | str,
+    *,
+    default_path: Optional[Path | str] = None,
+) -> bool:
+    """Return True if config_path resolves to the same path as the default config.json."""
+    ref = default_path if default_path is not None else get_default_config_path()
+    return normalize_config_path_key(config_path) == normalize_config_path_key(ref)
+
+
+def resolve_config_path(
+    raw_path: Optional[str],
+    *,
+    default_path: Optional[Path] = None,
+) -> Path:
+    """Validate and resolve a --config path (or return default config.json when None).
+
+    Raises ValueError with a user-facing explanation on invalid paths.
+    A valid .json path whose file does not yet exist is allowed (starts with defaults).
+    """
+    if raw_path is None:
+        base = default_path if default_path is not None else get_default_config_path()
+        return Path(base).resolve(strict=False)
+
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError("Invalid --config path: path cannot be empty or whitespace.")
+
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_path):
+        raise ValueError("Invalid --config path: path contains control characters.")
+
+    # Inspect the raw filename segment before Path normalization strips trailing dots/spaces
+    if raw_path.endswith(("/", "\\")):
+        raise ValueError(f"Invalid --config path '{raw_path}': must point to a .json file, not a directory.")
+
+    raw_segments = re.split(r"[\\/]", raw_path)
+    raw_name = raw_segments[-1] if raw_segments else ""
+    if not raw_name or raw_name in (".", ".."):
+        raise ValueError(f"Invalid --config path '{raw_path}': filename is missing or invalid.")
+    if raw_name.endswith(" ") or raw_name.endswith("."):
+        raise ValueError(
+            f"Invalid --config path '{raw_path}': filename cannot end with a space or dot."
+        )
+
+    candidate = Path(raw_path)
+    if candidate.exists() and candidate.is_dir():
+        raise ValueError(f"Invalid --config path '{raw_path}': path is an existing directory.")
+
+    resolved = candidate.resolve(strict=False)
+    if resolved.exists() and resolved.is_dir():
+        raise ValueError(f"Invalid --config path '{raw_path}': path is an existing directory.")
+
+    name = resolved.name
+    if not name or name.endswith(" ") or name.endswith("."):
+        raise ValueError(f"Invalid --config path '{raw_path}': invalid filename.")
+
+    if resolved.suffix.lower() != ".json" or name.lower() == ".json":
+        raise ValueError(
+            f"Invalid --config path '{raw_path}': config file must have a '.json' extension."
+        )
+
+    first_stem = name.split(".", 1)[0].strip().upper()
+    if first_stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise ValueError(
+            f"Invalid --config path '{raw_path}': '{first_stem}' is a reserved Windows device name."
+        )
+
+    parent = resolved.parent
+    if not parent.exists() or not parent.is_dir():
+        raise ValueError(
+            f"Invalid --config path '{raw_path}': parent directory does not exist ({parent})."
+        )
+
+    return resolved
+
+
 def get_macros_dir(config_path: Optional[Path] = None) -> Path:
-    """Resolve macros/ directory alongside config.json (never inside _MEIPASS)."""
-    base = Path(config_path).resolve().parent if config_path else get_default_config_path().parent
+    """Resolve macros/ directory alongside the active config file's parent directory (never _MEIPASS).
+
+    When --config points to a file in the app directory (e.g. alt.json), macros/ is shared
+    with the default profile. When --config points into another directory, macros/ resolves
+    inside that directory without renaming or moving any existing folders.
+    """
+    base = Path(config_path).resolve(strict=False).parent if config_path else get_default_config_path().parent
     return base / "macros"
 
 

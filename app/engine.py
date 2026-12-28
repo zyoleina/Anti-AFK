@@ -10,9 +10,38 @@ import threading
 import time
 from typing import Any, Callable, Optional
 
-from app.config import AppConfig, is_valid_key_name
+from app.config import ANTI_PATTERN_PROFILES, AppConfig, is_valid_key_name
 from app.process_tools import UserSafeTracker
 from app import win32_utils
+
+_PROFILE_SPECS: dict[str, dict[str, Any]] = {
+    "standard": {
+        "interval_mode_ratio": 0.55,
+        "hold_scale": 1.0,
+        "nudge_pause": (0.12, 0.25),
+        "double_tap_prob": 0.0,
+    },
+    "static_trading": {
+        "interval_mode_ratio": 0.62,
+        "hold_scale": 0.75,
+        "nudge_pause": (0.10, 0.20),
+        "double_tap_prob": 0.0,
+    },
+    "simulator": {
+        "interval_mode_ratio": 0.48,
+        "hold_scale": 0.85,
+        "nudge_pause": (0.11, 0.24),
+        "double_tap_prob": 0.35,
+        "double_tap_gap": (0.12, 0.26),
+    },
+    "obby_platformer": {
+        "interval_mode_ratio": 0.52,
+        "hold_scale": 1.15,
+        "nudge_pause": (0.14, 0.36),
+        "double_tap_prob": 0.30,
+        "double_tap_gap": (0.18, 0.34),
+    },
+}
 
 
 class EngineState(str, Enum):
@@ -105,6 +134,7 @@ class _DefaultWin32Backend:
     get_foreground_window_info = staticmethod(win32_utils.get_foreground_window_info)
     get_foreground_hwnd = staticmethod(win32_utils.get_foreground_hwnd)
     focus_window = staticmethod(win32_utils.focus_window)
+    get_user_notification_state = staticmethod(win32_utils.get_user_notification_state)
     is_cursor_in_client_rect = staticmethod(win32_utils.is_cursor_in_client_rect)
     client_relative_to_screen = staticmethod(win32_utils.client_relative_to_screen)
 
@@ -115,6 +145,7 @@ class AntiAfkEngine:
     FOCUS_POLL_INTERVAL = 0.5
     AUTO_FOCUS_SETTLE_SEC = 0.08
     NUDGE_PAUSE_RANGE = (0.12, 0.25)
+    FULLSCREEN_GUARD_REASON = "Fullscreen app active — auto-focus paused"
 
     def __init__(
         self,
@@ -149,6 +180,12 @@ class AntiAfkEngine:
         self._start_time: Optional[float] = None
         self._sent_count: int = 0
         self._skipped_count: int = 0
+        self._last_interval_sec: Optional[int] = None
+
+    @property
+    def last_interval_sec(self) -> Optional[int]:
+        with self._lock:
+            return self._last_interval_sec
 
     @property
     def user_safe_tracker(self) -> UserSafeTracker:
@@ -342,6 +379,68 @@ class AntiAfkEngine:
         backend.click(button=button)
         return True, f"{button}_click"
 
+    def _get_profile_spec(self, config: AppConfig) -> dict[str, Any]:
+        profile = getattr(config, "anti_pattern_profile", "standard")
+        if profile not in _PROFILE_SPECS:
+            profile = "standard"
+        return _PROFILE_SPECS[profile]
+
+    def _sample_triangular_int(self, lo: int, hi: int, mode_ratio: float = 0.55) -> int:
+        lo_i = int(lo)
+        hi_i = int(hi)
+        if lo_i >= hi_i:
+            return lo_i
+        mode = lo_i + (hi_i - lo_i) * mode_ratio
+        sampled = int(round(self._rng.triangular(lo_i, hi_i, mode)))
+        return max(lo_i, min(hi_i, sampled))
+
+    def _sample_interval(self, config: AppConfig) -> int:
+        """Sample a bounded non-uniform interval within [interval_min, interval_max]."""
+        spec = self._get_profile_spec(config)
+        return self._sample_triangular_int(
+            int(config.interval_min),
+            int(config.interval_max),
+            mode_ratio=float(spec["interval_mode_ratio"]),
+        )
+
+    def _sample_smart_defer(self, config: AppConfig) -> int:
+        """Sample a bounded short retry delay within [smart_defer_min_sec, smart_defer_max_sec]."""
+        return self._sample_triangular_int(
+            int(config.smart_defer_min_sec),
+            int(config.smart_defer_max_sec),
+            mode_ratio=0.50,
+        )
+
+    def _choose_action(self, actions: list[str], config: AppConfig) -> str:
+        """Pick an action from the enabled pool weighted by the selected anti-pattern profile."""
+        if len(actions) <= 1:
+            return actions[0]
+        profile = getattr(config, "anti_pattern_profile", "standard")
+        if profile not in ANTI_PATTERN_PROFILES or profile == "standard":
+            return self._rng.choice(actions)
+
+        weights: list[float] = []
+        for act in actions:
+            is_nudge = act in ("nudge (a/d)", "nudge (w/s)")
+            is_click = act in ("left_click", "right_click")
+            if profile == "static_trading":
+                w = 1.0 if is_nudge else 3.0
+            elif profile == "simulator":
+                w = 3.0 if (is_click or (not is_nudge and act != "space")) else (2.0 if act == "space" else 1.0)
+            elif profile == "obby_platformer":
+                w = 3.0 if (is_nudge or act == "space") else 1.0
+            else:
+                w = 1.0
+            weights.append(w)
+        return self._rng.choices(actions, weights=weights, k=1)[0]
+
+    def _sample_hold_sec(self, config: AppConfig) -> float:
+        lo = float(config.hold_min)
+        hi = float(config.hold_max)
+        raw = self._rng.uniform(lo, hi)
+        scale = float(self._get_profile_spec(config)["hold_scale"])
+        return max(lo, min(hi, raw * scale))
+
     def _execute_action(
         self,
         action: str,
@@ -350,22 +449,41 @@ class AntiAfkEngine:
     ) -> tuple[bool, str]:
         """Run one Anti-AFK action. Returns (executed, description_or_skip_reason)."""
         ev = cancel_event or self._stop_event
-        hold_sec = self._rng.uniform(float(config.hold_min), float(config.hold_max))
+        spec = self._get_profile_spec(config)
+        profile = getattr(config, "anti_pattern_profile", "standard")
+        hold_sec = self._sample_hold_sec(config)
+        nudge_pause_range = spec["nudge_pause"]
+        double_prob = float(spec.get("double_tap_prob", 0.0))
+        double_gap_range = spec.get("double_tap_gap", (0.12, 0.26))
 
         with self._input_lock:
             if action == "left_click":
-                return self._perform_safe_click("left", config)
+                ok, desc = self._perform_safe_click("left", config)
+                if ok and profile == "simulator" and self._rng.random() < double_prob:
+                    gap = self._rng.uniform(*double_gap_range)
+                    if not ev.wait(timeout=gap):
+                        ok2, _ = self._perform_safe_click("left", config)
+                        if ok2:
+                            desc = f"{desc} x2"
+                return ok, desc
             if action == "right_click":
-                return self._perform_safe_click("right", config)
+                ok, desc = self._perform_safe_click("right", config)
+                if ok and profile == "simulator" and self._rng.random() < double_prob:
+                    gap = self._rng.uniform(*double_gap_range)
+                    if not ev.wait(timeout=gap):
+                        ok2, _ = self._perform_safe_click("right", config)
+                        if ok2:
+                            desc = f"{desc} x2"
+                return ok, desc
             if action == "nudge (a/d)":
                 first, second = self._rng.choice([("a", "d"), ("d", "a")])
                 self._press_hold(first, hold_sec, cancel_event=ev)
                 if ev.is_set():
                     return False, "Cancelled mid-nudge"
-                pause = self._rng.uniform(*self.NUDGE_PAUSE_RANGE)
+                pause = self._rng.uniform(*nudge_pause_range)
                 if ev.wait(timeout=pause):
                     return False, "Cancelled mid-nudge"
-                hold_sec_2 = self._rng.uniform(float(config.hold_min), float(config.hold_max))
+                hold_sec_2 = self._sample_hold_sec(config)
                 self._press_hold(second, hold_sec_2, cancel_event=ev)
                 return True, f"nudge ({first}->{second}, {hold_sec:.2f}s)"
             if action == "nudge (w/s)":
@@ -373,14 +491,26 @@ class AntiAfkEngine:
                 self._press_hold(first, hold_sec, cancel_event=ev)
                 if ev.is_set():
                     return False, "Cancelled mid-nudge"
-                pause = self._rng.uniform(*self.NUDGE_PAUSE_RANGE)
+                pause = self._rng.uniform(*nudge_pause_range)
                 if ev.wait(timeout=pause):
                     return False, "Cancelled mid-nudge"
-                hold_sec_2 = self._rng.uniform(float(config.hold_min), float(config.hold_max))
+                hold_sec_2 = self._sample_hold_sec(config)
                 self._press_hold(second, hold_sec_2, cancel_event=ev)
                 return True, f"nudge ({first}->{second}, {hold_sec:.2f}s)"
 
             self._press_hold(action, hold_sec, cancel_event=ev)
+            if ev.is_set():
+                return False, "Cancelled mid-key"
+            should_double = (
+                (profile == "obby_platformer" and action == "space")
+                or (profile == "simulator" and action != "space")
+            ) and self._rng.random() < double_prob
+            if should_double:
+                gap = self._rng.uniform(*double_gap_range)
+                if not ev.wait(timeout=gap):
+                    hold_sec_2 = self._sample_hold_sec(config)
+                    self._press_hold(action, hold_sec_2, cancel_event=ev)
+                    return True, f"key ({action} x2, {hold_sec:.2f}s)"
             return True, f"key ({action}, {hold_sec:.2f}s)"
 
     def start(self, config: AppConfig) -> None:
@@ -409,7 +539,8 @@ class AntiAfkEngine:
         pool = ", ".join(config.get_effective_actions())
         self._log(
             f"Started: pool=[{pool}], interval={config.interval_min}-{config.interval_max}s, "
-            f"hold={config.hold_min:.2f}-{config.hold_max:.2f}s, focus_check={config.check_focus}",
+            f"hold={config.hold_min:.2f}-{config.hold_max:.2f}s, profile={config.anti_pattern_profile}, "
+            f"focus_check={config.check_focus}",
             level="info",
         )
         self._emit_stats()
@@ -474,6 +605,17 @@ class AntiAfkEngine:
         if focused:
             return True, None, ""
 
+        # Fullscreen App Guard: never steal focus while another app is in fullscreen/busy/presentation mode
+        if config.fullscreen_guard_enabled:
+            get_quns = getattr(self._win32, "get_user_notification_state", None)
+            if callable(get_quns):
+                try:
+                    quns_state = get_quns()
+                except Exception:
+                    quns_state = None
+                if quns_state in win32_utils.FULLSCREEN_BLOCK_STATES:
+                    return False, None, self.FULLSCREEN_GUARD_REASON
+
         get_fg_hwnd = getattr(self._win32, "get_foreground_hwnd", None)
         prev_hwnd = (
             fg_info.hwnd
@@ -522,10 +664,21 @@ class AntiAfkEngine:
         actions = config.get_effective_actions()
         terminal_error: Optional[str] = None
         stopped_by_failsafe = False
+        pending_defer_wait: Optional[int] = None
+        total_deferred_sec = 0
+        defer_cap_warned = False
+        fullscreen_pause_logged = False
+        defer_cap_sec = max(1, int(config.interval_max))
 
         try:
             while not self._stop_event.is_set():
-                total_wait = self._rng.randint(config.interval_min, config.interval_max)
+                if pending_defer_wait is not None:
+                    total_wait = pending_defer_wait
+                    pending_defer_wait = None
+                else:
+                    total_wait = self._sample_interval(config)
+                    with self._lock:
+                        self._last_interval_sec = total_wait
                 remaining = total_wait
                 self._set_state(EngineState.RUNNING, "Running")
 
@@ -541,18 +694,57 @@ class AntiAfkEngine:
 
                 self._emit(CountdownEvent(remaining_sec=0, total_sec=total_wait))
 
-                # User-Safe Idle Check: pause AFK action if real user is actively typing/moving
+                # User-Safe Idle Check: pause or smart-defer AFK action if real user is actively typing/moving
                 if config.user_safe_enabled:
                     user_active, idle_sec = self._user_safe.is_user_active(config.user_safe_idle_sec)
                     if user_active:
-                        reason = f"User active ({idle_sec:.1f}s idle) — AFK action paused"
                         with self._lock:
                             self._skipped_count += 1
                             skipped = self._skipped_count
-                        self._emit(ActionSkippedEvent(reason=reason, skipped_count=skipped))
-                        self._log(f"Skipped: {reason}", level="info")
+
+                        if config.smart_defer_enabled:
+                            remaining_budget = defer_cap_sec - total_deferred_sec
+                            if remaining_budget <= 0 or (
+                                total_deferred_sec > 0
+                                and remaining_budget < int(config.smart_defer_min_sec)
+                            ):
+                                pending_defer_wait = None
+                                total_deferred_sec = 0
+                                reason = (
+                                    f"User active ({idle_sec:.1f}s idle) — smart defer cap reached, "
+                                    "resetting interval"
+                                )
+                                self._emit(ActionSkippedEvent(reason=reason, skipped_count=skipped))
+                                self._log(f"Skipped: {reason}", level="info")
+                                if not defer_cap_warned:
+                                    defer_cap_warned = True
+                                    self._log(
+                                        f"Warning: Smart defer reached max interval safety cap ({defer_cap_sec}s); "
+                                        "falling back to full interval.",
+                                        level="warn",
+                                    )
+                            else:
+                                sampled_defer = self._sample_smart_defer(config)
+                                defer_sec = min(sampled_defer, remaining_budget)
+                                total_deferred_sec += defer_sec
+                                pending_defer_wait = defer_sec
+                                reason = (
+                                    f"User active ({idle_sec:.1f}s idle) — smart defer {defer_sec}s"
+                                )
+                                self._emit(ActionSkippedEvent(reason=reason, skipped_count=skipped))
+                                self._log(f"Skipped: {reason}", level="info")
+                        else:
+                            pending_defer_wait = None
+                            total_deferred_sec = 0
+                            reason = f"User active ({idle_sec:.1f}s idle) — AFK action paused"
+                            self._emit(ActionSkippedEvent(reason=reason, skipped_count=skipped))
+                            self._log(f"Skipped: {reason}", level="info")
+
                         self._emit_stats()
                         continue
+
+                total_deferred_sec = 0
+                defer_cap_warned = False
 
                 restore_hwnd: Optional[int] = None
                 if config.auto_focus_target:
@@ -565,9 +757,16 @@ class AntiAfkEngine:
                             self._skipped_count += 1
                             skipped = self._skipped_count
                         self._emit(ActionSkippedEvent(reason=skip_reason, skipped_count=skipped))
-                        self._log(f"Skipped: {skip_reason}", level="warn")
+                        if skip_reason == self.FULLSCREEN_GUARD_REASON:
+                            if not fullscreen_pause_logged:
+                                fullscreen_pause_logged = True
+                                self._log(f"Skipped: {skip_reason}", level="info")
+                        else:
+                            fullscreen_pause_logged = False
+                            self._log(f"Skipped: {skip_reason}", level="warn")
                         self._emit_stats()
                         continue
+                    fullscreen_pause_logged = False
                     self._set_state(EngineState.RUNNING, "Sending input...")
                 elif config.check_focus:
                     if not self._wait_for_focus(config):
@@ -578,7 +777,7 @@ class AntiAfkEngine:
                     self._restore_previous_window(restore_hwnd)
                     break
 
-                chosen = self._rng.choice(actions)
+                chosen = self._choose_action(actions, config)
                 try:
                     if (
                         config.macro_trigger_mode == "AFK"
@@ -665,7 +864,7 @@ class AntiAfkEngine:
                 self._log(f"Test skipped: {reason}", level="warn")
                 return False, reason
 
-        chosen = self._rng.choice(config.get_effective_actions())
+        chosen = self._choose_action(config.get_effective_actions(), config)
         try:
             executed, detail = self._execute_action(chosen, config, cancel_event=local_cancel)
             if executed:

@@ -10,6 +10,7 @@ import os
 import sys
 import threading
 from typing import Any, Callable, Optional
+import uuid
 import weakref
 
 from app import win32_utils
@@ -1045,3 +1046,405 @@ def restore_orphaned_hidden_windows(
         except Exception:
             pass
     return restored
+
+
+# ----------------------------------------------------------------------
+# Per-App Audio Mute via Pure-ctypes WASAPI (ISimpleAudioVolume)
+# ----------------------------------------------------------------------
+COINIT_APARTMENTTHREADED = 0x2
+CLSCTX_ALL = 23
+S_OK = 0
+S_FALSE = 1
+RPC_E_CHANGED_MODE = -2147417850  # 0x80010106
+_E_RENDER = 0
+_E_CONSOLE = 0
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_uuid(cls, value: str) -> "_GUID":
+        u = uuid.UUID(value)
+        d4 = (ctypes.c_ubyte * 8).from_buffer_copy(u.bytes[8:])
+        return cls(
+            u.time_low,
+            u.time_mid,
+            u.time_hi_version,
+            d4,
+        )
+
+
+_CLSID_MMDEVICE_ENUMERATOR = _GUID.from_uuid("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+_IID_IMMDEVICE_ENUMERATOR = _GUID.from_uuid("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+_IID_IAUDIO_SESSION_MANAGER2 = _GUID.from_uuid("{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}")
+_IID_IAUDIO_SESSION_CONTROL2 = _GUID.from_uuid("{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}")
+_IID_ISIMPLE_AUDIO_VOLUME = _GUID.from_uuid("{87CE5498-68D6-44E5-9215-6DA47EF883D8}")
+
+if IS_WINDOWS:
+    try:
+        _ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        _ole32.CoInitializeEx.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+        _ole32.CoInitializeEx.restype = ctypes.c_long
+        _ole32.CoUninitialize.argtypes = ()
+        _ole32.CoUninitialize.restype = None
+        _ole32.CoCreateInstance.argtypes = (
+            ctypes.POINTER(_GUID),
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_GUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        _ole32.CoCreateInstance.restype = ctypes.c_long
+    except Exception:
+        _ole32 = None
+else:
+    _ole32 = None
+
+
+@dataclass(frozen=True)
+class AudioMuteResult:
+    """Result of muting or restoring per-PID WASAPI audio."""
+
+    ok: bool
+    pid: int
+    muted: bool
+    prior_muted: Optional[bool]
+    found_session: bool
+    message: str
+
+
+def _com_vtable_fn(
+    ptr: ctypes.c_void_p,
+    slot: int,
+    restype: Any,
+    *argtypes: Any,
+) -> Any:
+    vtable = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    proto = ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)
+    return proto(vtable[slot])
+
+
+def _com_release(ptr: Optional[ctypes.c_void_p]) -> None:
+    if ptr is None or not ptr.value:
+        return
+    try:
+        release_fn = _com_vtable_fn(ptr, 2, wintypes.ULONG)
+        release_fn(ptr)
+    except Exception:
+        pass
+
+
+def _wasapi_set_pid_mute(
+    pid: int,
+    mute: bool,
+    *,
+    ole32_backend: Any = None,
+) -> AudioMuteResult:
+    """Set WASAPI ISimpleAudioVolume mute state for all render sessions matching `pid`.
+
+    Returns AudioMuteResult including whether the session was previously muted.
+    Properly handles CoInitializeEx / RPC_E_CHANGED_MODE / CoUninitialize and releases all COM pointers.
+    """
+    if pid <= 0:
+        return AudioMuteResult(False, pid, False, None, False, "Invalid target PID.")
+
+    ole32 = ole32_backend if ole32_backend is not None else _ole32
+    if (not IS_WINDOWS and ole32_backend is None) or ole32 is None:
+        return AudioMuteResult(False, pid, False, None, False, "WASAPI audio mute requires Windows.")
+
+    hr_init = int(ole32.CoInitializeEx(None, wintypes.DWORD(COINIT_APARTMENTTHREADED)))
+    should_uninit = hr_init in (S_OK, S_FALSE)
+    if hr_init not in (S_OK, S_FALSE, RPC_E_CHANGED_MODE):
+        return AudioMuteResult(
+            False,
+            pid,
+            False,
+            None,
+            False,
+            f"WASAPI COM initialization failed (HRESULT 0x{hr_init & 0xFFFFFFFF:08X}).",
+        )
+
+    enumerator = ctypes.c_void_p()
+    device = ctypes.c_void_p()
+    mgr = ctypes.c_void_p()
+    session_enum = ctypes.c_void_p()
+    try:
+        hr = int(
+            ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_MMDEVICE_ENUMERATOR),
+                None,
+                wintypes.DWORD(CLSCTX_ALL),
+                ctypes.byref(_IID_IMMDEVICE_ENUMERATOR),
+                ctypes.byref(enumerator),
+            )
+        )
+        if hr < 0 or not enumerator.value:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"WASAPI device enumerator unavailable (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            )
+
+        # IMMDeviceEnumerator::GetDefaultAudioEndpoint (slot 4)
+        get_default = _com_vtable_fn(
+            enumerator, 4, ctypes.c_long, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+        )
+        hr = int(get_default(enumerator, _E_RENDER, _E_CONSOLE, ctypes.byref(device)))
+        if hr < 0 or not device.value:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"No default audio output device (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            )
+
+        # IMMDevice::Activate (slot 3) -> IAudioSessionManager2
+        activate = _com_vtable_fn(
+            device,
+            3,
+            ctypes.c_long,
+            ctypes.POINTER(_GUID),
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )
+        hr = int(
+            activate(
+                device,
+                ctypes.byref(_IID_IAUDIO_SESSION_MANAGER2),
+                wintypes.DWORD(CLSCTX_ALL),
+                None,
+                ctypes.byref(mgr),
+            )
+        )
+        if hr < 0 or not mgr.value:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"IAudioSessionManager2 activation failed (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            )
+
+        # IAudioSessionManager2::GetSessionEnumerator (slot 5)
+        get_enum = _com_vtable_fn(mgr, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))
+        hr = int(get_enum(mgr, ctypes.byref(session_enum)))
+        if hr < 0 or not session_enum.value:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"Audio session enumerator failed (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            )
+
+        # IAudioSessionEnumerator::GetCount (slot 3) & GetSession (slot 4)
+        get_count = _com_vtable_fn(session_enum, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))
+        get_session = _com_vtable_fn(
+            session_enum, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+        )
+        count = ctypes.c_int(0)
+        hr = int(get_count(session_enum, ctypes.byref(count)))
+        if hr < 0:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"Audio session count failed (HRESULT 0x{hr & 0xFFFFFFFF:08X}).",
+            )
+
+        matched = 0
+        prior_states: list[bool] = []
+        for idx in range(max(0, int(count.value))):
+            ctrl = ctypes.c_void_p()
+            ctrl2 = ctypes.c_void_p()
+            vol = ctypes.c_void_p()
+            try:
+                if int(get_session(session_enum, idx, ctypes.byref(ctrl))) < 0 or not ctrl.value:
+                    continue
+                qi_ctrl2 = _com_vtable_fn(
+                    ctrl,
+                    0,
+                    ctypes.c_long,
+                    ctypes.POINTER(_GUID),
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                if (
+                    int(qi_ctrl2(ctrl, ctypes.byref(_IID_IAUDIO_SESSION_CONTROL2), ctypes.byref(ctrl2)))
+                    < 0
+                    or not ctrl2.value
+                ):
+                    continue
+
+                # IAudioSessionControl2::GetProcessId (slot 14)
+                get_pid = _com_vtable_fn(ctrl2, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))
+                sess_pid = wintypes.DWORD(0)
+                if int(get_pid(ctrl2, ctypes.byref(sess_pid))) < 0:
+                    continue
+                if int(sess_pid.value) != int(pid):
+                    continue
+
+                qi_vol = _com_vtable_fn(
+                    ctrl,
+                    0,
+                    ctypes.c_long,
+                    ctypes.POINTER(_GUID),
+                    ctypes.POINTER(ctypes.c_void_p),
+                )
+                if (
+                    int(qi_vol(ctrl, ctypes.byref(_IID_ISIMPLE_AUDIO_VOLUME), ctypes.byref(vol))) < 0
+                    or not vol.value
+                ):
+                    continue
+
+                # ISimpleAudioVolume::GetMute (slot 6) & SetMute (slot 5)
+                get_mute = _com_vtable_fn(vol, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL))
+                set_mute = _com_vtable_fn(vol, 5, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p)
+                cur_mute = wintypes.BOOL(0)
+                if int(get_mute(vol, ctypes.byref(cur_mute))) >= 0:
+                    prior_states.append(bool(cur_mute.value))
+
+                if int(set_mute(vol, wintypes.BOOL(1 if mute else 0), None)) >= 0:
+                    matched += 1
+            finally:
+                _com_release(vol)
+                _com_release(ctrl2)
+                _com_release(ctrl)
+
+        if matched == 0:
+            return AudioMuteResult(
+                False,
+                pid,
+                False,
+                None,
+                False,
+                f"No active WASAPI audio session found for PID {pid}.",
+            )
+
+        prior_muted = all(prior_states) if prior_states else False
+        action_word = "Muted" if mute else "Unmuted"
+        return AudioMuteResult(
+            True,
+            pid,
+            bool(mute),
+            prior_muted,
+            True,
+            f"{action_word} target audio for PID {pid}.",
+        )
+    except Exception as exc:
+        return AudioMuteResult(
+            False,
+            pid,
+            False,
+            None,
+            False,
+            f"WASAPI audio mute error: {type(exc).__name__}.",
+        )
+    finally:
+        _com_release(session_enum)
+        _com_release(mgr)
+        _com_release(device)
+        _com_release(enumerator)
+        if should_uninit:
+            try:
+                ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+class TargetAudioMuteController:
+    """Mutes strictly the single target Roblox PID while running and restores prior mute state."""
+
+    def __init__(
+        self,
+        *,
+        set_pid_mute_fn: Optional[Callable[[int, bool], AudioMuteResult]] = None,
+    ) -> None:
+        self._set_pid_mute = set_pid_mute_fn or _wasapi_set_pid_mute
+        self._lock = threading.Lock()
+        self._muted_pid: Optional[int] = None
+        self._prior_muted: bool = False
+
+    @property
+    def muted_pid(self) -> Optional[int]:
+        with self._lock:
+            return self._muted_pid
+
+    @property
+    def prior_muted(self) -> bool:
+        with self._lock:
+            return self._prior_muted
+
+    def mute_pid(self, pid: int) -> AudioMuteResult:
+        """Mute target `pid`, remembering whether it was already manually muted."""
+        if pid <= 0:
+            return AudioMuteResult(False, pid, False, None, False, "Invalid target PID.")
+
+        with self._lock:
+            if self._muted_pid == pid:
+                return AudioMuteResult(
+                    True, pid, True, self._prior_muted, True, f"Target PID {pid} already muted."
+                )
+            old_pid = self._muted_pid
+            old_prior = self._prior_muted
+            if old_pid is not None and old_pid != pid:
+                self._muted_pid = None
+                self._prior_muted = False
+            else:
+                old_pid = None
+
+        if old_pid is not None and not old_prior:
+            try:
+                self._set_pid_mute(old_pid, False)
+            except Exception:
+                pass
+
+        res = self._set_pid_mute(pid, True)
+        if res.ok:
+            with self._lock:
+                self._muted_pid = pid
+                self._prior_muted = bool(res.prior_muted)
+        return res
+
+    def restore(self) -> AudioMuteResult:
+        """Restore the target PID's previous mute state (never unmutes manually muted audio)."""
+        with self._lock:
+            pid = self._muted_pid
+            prior = self._prior_muted
+            self._muted_pid = None
+            self._prior_muted = False
+
+        if pid is None:
+            return AudioMuteResult(True, 0, False, None, False, "Audio mute not active.")
+
+        if prior:
+            return AudioMuteResult(
+                True,
+                pid,
+                True,
+                True,
+                True,
+                f"Preserved pre-existing manual mute for PID {pid}.",
+            )
+
+        res = self._set_pid_mute(pid, False)
+        if not res.ok and not res.found_session:
+            return AudioMuteResult(
+                True, pid, False, False, False, f"Target PID {pid} audio session already closed."
+            )
+        return res

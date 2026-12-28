@@ -2303,5 +2303,1552 @@ class TestAuditHardeningFixes(unittest.TestCase):
                 qt_app.processEvents()
 
 
+class TestV11Stage1SmartDeferAndProfiles(unittest.TestCase):
+    """Tests for v1.1.0 Stage 1: quick UI cleanups, Smart Defer, jitter, and Anti-Pattern Profiles."""
+
+    def test_macro_test_run_prev_hwnd_restore_guard(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.macros import MacroDefinition, MacroStep
+        from app import win32_utils
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                win._get_current_target_hwnd = lambda: 200  # type: ignore[method-assign]
+                macro = MacroDefinition(name="Quick", steps=[MacroStep(type="delay", seconds=0.01)])
+
+                # Case 1: Target hwnd (200) is STILL foreground after run -> restores prev_hwnd (100)
+                fg_seq = iter([100, 200])
+                done1 = threading.Event()
+                win._macro_player.run_sync = lambda *_a, **_kw: (True, "ok")  # type: ignore[method-assign]
+                with (
+                    patch.object(win32_utils, "get_foreground_hwnd", side_effect=lambda: next(fg_seq)),
+                    patch.object(win32_utils, "focus_window", return_value=True) as mock_focus,
+                ):
+                    self.assertTrue(
+                        win._start_macro_async(
+                            macro,
+                            "TestRestoreYes",
+                            on_done=lambda _ok, _m: done1.set(),
+                            auto_focus=True,
+                        )
+                    )
+                    worker = win._macro_worker
+                    if worker is not None:
+                        worker.join(timeout=2.0)
+                self.assertEqual([c.args[0] for c in mock_focus.call_args_list], [200, 100])
+
+                # Case 2: User manually Alt-Tabbed to another window (300) during run -> skips restoring 100
+                fg_seq2 = iter([100, 300])
+                with (
+                    patch.object(win32_utils, "get_foreground_hwnd", side_effect=lambda: next(fg_seq2)),
+                    patch.object(win32_utils, "focus_window", return_value=True) as mock_focus2,
+                ):
+                    self.assertTrue(
+                        win._start_macro_async(
+                            macro,
+                            "TestRestoreSkip",
+                            auto_focus=True,
+                        )
+                    )
+                    worker2 = win._macro_worker
+                    if worker2 is not None:
+                        worker2.join(timeout=2.0)
+                self.assertEqual([c.args[0] for c in mock_focus2.call_args_list], [200])
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_rollback_suppression_cleared_on_engine_error(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                win._suppress_idle_visual_on_rollback = True
+                win._handle_engine_event_ui(StateChangedEvent(EngineState.ERROR, "Driver failure"))
+                self.assertFalse(win._suppress_idle_visual_on_rollback)
+                self.assertEqual(win.pill_label.text(), "Error")
+                self.assertIn("Driver failure", win.state_caption.text())
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_config_stage1_backward_compat_and_validation(self) -> None:
+        from app.config import ANTI_PATTERN_PROFILES, AppConfig, load_config_with_status
+
+        # Old config dict missing all Stage 1 keys loads cleanly with defaults
+        old_dict = {
+            "actions": ["space"],
+            "interval_min": 180,
+            "interval_max": 300,
+            "user_safe_enabled": True,
+        }
+        cfg = AppConfig.from_dict(old_dict)
+        self.assertTrue(cfg.smart_defer_enabled)
+        self.assertEqual(cfg.smart_defer_min_sec, 30)
+        self.assertEqual(cfg.smart_defer_max_sec, 60)
+        self.assertEqual(cfg.anti_pattern_profile, "standard")
+        self.assertEqual(cfg.validate(), [])
+
+        # All 4 allowlisted profiles validate cleanly
+        for prof in ANTI_PATTERN_PROFILES:
+            self.assertEqual(AppConfig(anti_pattern_profile=prof).validate(), [])
+
+        # Reject bool for ints, non-bool for enabled, out-of-range, min > max, invalid profile
+        self.assertTrue(AppConfig.from_dict({"smart_defer_min_sec": True}).validate())
+        self.assertTrue(AppConfig.from_dict({"smart_defer_max_sec": False}).validate())
+        self.assertTrue(AppConfig.from_dict({"smart_defer_enabled": "yes"}).validate())
+        self.assertTrue(AppConfig(smart_defer_min_sec=5, smart_defer_max_sec=30).validate())
+        self.assertTrue(AppConfig(smart_defer_min_sec=30, smart_defer_max_sec=500).validate())
+        self.assertTrue(AppConfig(smart_defer_min_sec=90, smart_defer_max_sec=30).validate())
+        self.assertTrue(AppConfig(anti_pattern_profile="teleport_hack").validate())
+
+        # Disk load recovers cleanly if JSON contains invalid Stage 1 field
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "config.json"
+            p.write_text('{"smart_defer_min_sec": true}', encoding="utf-8")
+            res = load_config_with_status(p)
+            self.assertTrue(res.recovered)
+            self.assertEqual(res.config.smart_defer_min_sec, 30)
+
+    def test_smart_defer_short_retry_vs_legacy_reset_and_safety_cap_warning(self) -> None:
+        import random
+        from app.engine import CountdownEvent, LogEvent
+        from app.process_tools import UserSafeTracker
+
+        def _run_cycles(cfg: AppConfig, max_countdowns: int) -> tuple[list[int], list[LogEvent]]:
+            totals: list[int] = []
+            logs: list[LogEvent] = []
+            done = threading.Event()
+
+            def on_ev(ev):
+                if isinstance(ev, CountdownEvent) and ev.remaining_sec == ev.total_sec and ev.total_sec > 0:
+                    totals.append(ev.total_sec)
+                    if len(totals) >= max_countdowns:
+                        done.set()
+                elif isinstance(ev, LogEvent):
+                    logs.append(ev)
+
+            # Always report user active (1s idle < threshold)
+            tracker = UserSafeTracker(
+                get_last_input=lambda: 9000,
+                get_now_tick=lambda: 10000,
+            )
+            eng = AntiAfkEngine(
+                on_event=on_ev,
+                input_backend=FakeInputBackend(),
+                win32_backend=FakeWin32Backend(focused=True),
+                rng=random.Random(42),
+                user_safe_tracker=tracker,
+            )
+            # Instant countdown tick so test runs in milliseconds
+            eng._interruptible_wait = lambda _sec: eng._stop_event.is_set()  # type: ignore[method-assign]
+            eng.start(cfg)
+            try:
+                self.assertTrue(done.wait(timeout=3.0), f"Only saw {len(totals)} cycles: {totals}")
+            finally:
+                eng.stop(wait=True, timeout=2.0)
+            return totals, logs
+
+        # 1. Smart Defer ON -> first cycle uses full interval [180, 300], second cycle defers within [30, 60]
+        cfg_defer = AppConfig(
+            actions=["space"],
+            interval_min=180,
+            interval_max=300,
+            user_safe_enabled=True,
+            user_safe_idle_sec=15,
+            smart_defer_enabled=True,
+            smart_defer_min_sec=30,
+            smart_defer_max_sec=60,
+        )
+        totals_defer, _ = _run_cycles(cfg_defer, max_countdowns=2)
+        self.assertTrue(180 <= totals_defer[0] <= 300)
+        self.assertTrue(30 <= totals_defer[1] <= 60, f"Expected short defer 30..60, got {totals_defer[1]}")
+
+        # 2. Smart Defer OFF (legacy reset) -> second cycle resets back to full interval [180, 300]
+        cfg_legacy = AppConfig(
+            actions=["space"],
+            interval_min=180,
+            interval_max=300,
+            user_safe_enabled=True,
+            user_safe_idle_sec=15,
+            smart_defer_enabled=False,
+            smart_defer_min_sec=30,
+            smart_defer_max_sec=60,
+        )
+        totals_legacy, _ = _run_cycles(cfg_legacy, max_countdowns=2)
+        self.assertTrue(180 <= totals_legacy[0] <= 300)
+        self.assertTrue(180 <= totals_legacy[1] <= 300)
+
+        # 3. Safety cap fallback: repeated defers push up to interval_max (60s) -> warns ONCE and resets to full interval
+        cfg_cap = AppConfig(
+            actions=["space"],
+            interval_min=50,
+            interval_max=60,
+            user_safe_enabled=True,
+            user_safe_idle_sec=15,
+            smart_defer_enabled=True,
+            smart_defer_min_sec=20,
+            smart_defer_max_sec=25,
+        )
+        totals_cap, logs_cap = _run_cycles(cfg_cap, max_countdowns=7)
+        cap_warnings = [lg for lg in logs_cap if "safety cap" in lg.message.lower()]
+        self.assertEqual(len(cap_warnings), 1, f"Expected single cap warning, got: {[l.message for l in cap_warnings]}")
+        # After defers consume the 60s budget, a full [50, 60] reset cycle must occur
+        self.assertTrue(any(50 <= t <= 60 for t in totals_cap[2:]), f"Expected full reset in {totals_cap}")
+
+    def test_bounded_jitter_distribution_and_all_four_anti_pattern_profiles(self) -> None:
+        import random
+        from app.config import ANTI_PATTERN_PROFILES
+
+        # 1. Bounded non-uniform jitter stays strictly inside [lo, hi] and shows non-flat spread
+        eng = AntiAfkEngine(
+            input_backend=FakeInputBackend(),
+            win32_backend=FakeWin32Backend(focused=True),
+            rng=random.Random(12345),
+        )
+        cfg_j = AppConfig(interval_min=100, interval_max=200)
+        samples = [eng._sample_interval(cfg_j) for _ in range(300)]
+        self.assertTrue(all(100 <= s <= 200 for s in samples))
+        self.assertGreater(len(set(samples)), 20)
+        # Triangular distribution concentrates more mass in the middle half than at the extreme quartiles
+        middle = sum(1 for s in samples if 125 <= s <= 175)
+        self.assertGreater(middle, len(samples) * 0.55)
+
+        # Degenerate lo == hi stays exact
+        self.assertEqual(eng._sample_interval(AppConfig(interval_min=42, interval_max=42)), 42)
+
+        # 2. All 4 anti-pattern profiles execute cleanly using only OS-native input helpers & enabled pool
+        for profile in ANTI_PATTERN_PROFILES:
+            fake_in = FakeInputBackend()
+            fake_w32 = FakeWin32Backend(focused=True, cursor_in_rect=True)
+            p_eng = AntiAfkEngine(
+                input_backend=fake_in,
+                win32_backend=fake_w32,
+                rng=random.Random(7),
+            )
+            p_cfg = AppConfig(
+                actions=["space", "nudge (a/d)", "left_click"],
+                interval_min=10,
+                interval_max=20,
+                hold_min=0.01,
+                hold_max=0.02,
+                anti_pattern_profile=profile,
+            )
+            enabled = set(p_cfg.get_effective_actions())
+            for _ in range(15):
+                chosen = p_eng._choose_action(p_cfg.get_effective_actions(), p_cfg)
+                self.assertIn(chosen, enabled)
+                ok, desc = p_eng._execute_action(chosen, p_cfg)
+                self.assertTrue(ok, f"Profile {profile} failed on {chosen}: {desc}")
+                self.assertEqual(fake_in.held_keys, set())
+
+
+class TestV11Stage2OvernightMode(unittest.TestCase):
+    """Mocked tests for v1.1.0 Stage 2: Keep-Awake, Fullscreen Guard, and Per-App Audio Mute."""
+
+    def test_stage2_config_defaults_backward_compat_and_strict_bool_validation(self) -> None:
+        from app.config import AppConfig, load_config_with_status
+
+        # Old dict without Stage 2 keys loads cleanly with expected defaults
+        cfg = AppConfig.from_dict({"actions": ["space"], "interval_min": 60, "interval_max": 120})
+        self.assertFalse(cfg.keep_awake_enabled)
+        self.assertTrue(cfg.fullscreen_guard_enabled)
+        self.assertFalse(cfg.mute_target_audio)
+        self.assertEqual(cfg.validate(), [])
+
+        # Non-bool values rejected strictly
+        for key in ("keep_awake_enabled", "fullscreen_guard_enabled", "mute_target_audio"):
+            bad = AppConfig.from_dict({key: "true"})
+            self.assertTrue(bad.validate(), f"{key}='true' must fail validation")
+            bad_int = AppConfig.from_dict({key: 1})
+            self.assertTrue(bad_int.validate(), f"{key}=1 must fail validation")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p = Path(tmpdir) / "config.json"
+            p.write_text('{"keep_awake_enabled": "yes"}', encoding="utf-8")
+            res = load_config_with_status(p)
+            self.assertTrue(res.recovered)
+            self.assertFalse(res.config.keep_awake_enabled)
+
+    def test_keep_awake_same_thread_set_reset_on_start_stop_error_rollback_and_shutdown(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.win32_utils import ES_CONTINUOUS, ES_SYSTEM_REQUIRED, KeepAwakeController
+        from app.ui import AntiAfkWindow
+
+        ES_DISPLAY_REQUIRED = 0x00000002
+        calls: list[tuple[int, int]] = []  # (thread_id, flags)
+
+        def fake_set_exec_state(flags):
+            val = int(getattr(flags, "value", flags))
+            calls.append((threading.get_ident(), val))
+            return ES_CONTINUOUS
+
+        main_tid = threading.get_ident()
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                win._keep_awake = KeepAwakeController(set_execution_state_fn=fake_set_exec_state)
+                fake_engine = MagicMock()
+                fake_engine.is_running = False
+                win._engine = fake_engine
+                win.keep_awake_toggle.setChecked(True)
+
+                # 1. Start enables ES_CONTINUOUS | ES_SYSTEM_REQUIRED (never ES_DISPLAY_REQUIRED) on UI thread
+                win.toggle_running()
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0], (main_tid, ES_CONTINUOUS | ES_SYSTEM_REQUIRED))
+                self.assertEqual(calls[0][1] & ES_DISPLAY_REQUIRED, 0)
+                self.assertTrue(win._keep_awake.is_active)
+
+                # 2. Stop resets to ES_CONTINUOUS on the SAME UI thread
+                fake_engine.is_running = True
+                win.toggle_running()
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(calls[1], (main_tid, ES_CONTINUOUS))
+                self.assertFalse(win._keep_awake.is_active)
+
+                # 3. Engine ERROR event also resets keep-awake on UI thread
+                fake_engine.is_running = False
+                win.toggle_running()
+                self.assertTrue(win._keep_awake.is_active)
+                win._handle_engine_event_ui(StateChangedEvent(EngineState.ERROR, "Simulated error"))
+                self.assertFalse(win._keep_awake.is_active)
+                self.assertEqual(calls[-1], (main_tid, ES_CONTINUOUS))
+
+                # 4. Partial-start rollback resets keep-awake on UI thread
+                win._sync_background_timers = MagicMock(side_effect=RuntimeError("boom"))
+                win.toggle_running()
+                self.assertFalse(win._keep_awake.is_active)
+                self.assertEqual(calls[-1], (main_tid, ES_CONTINUOUS))
+
+                # 5. _shutdown_once() resets keep-awake if still active
+                win._keep_awake.enable()
+                self.assertTrue(win._keep_awake.is_active)
+                win._shutdown_once()
+                self.assertFalse(win._keep_awake.is_active)
+                self.assertEqual(calls[-1], (main_tid, ES_CONTINUOUS))
+                # Every single call occurred on the same persistent UI main thread
+                self.assertTrue(all(tid == main_tid for tid, _ in calls))
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_fullscreen_guard_pauses_auto_focus_allows_target_fullscreen_and_logs_once(self) -> None:
+        import ctypes
+        import random
+        from app.engine import ActionExecutedEvent, ActionSkippedEvent, LogEvent
+        from app.win32_utils import (
+            QUNS_ACCEPTS_NOTIFICATIONS,
+            QUNS_BUSY,
+            QUNS_PRESENTATION_MODE,
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+            get_user_notification_state,
+        )
+
+        # Direct SHQueryUserNotificationState helper test (mocked shell32)
+        fake_shell32 = MagicMock()
+
+        def fake_query(ptr):
+            ctypes.cast(ptr, ctypes.POINTER(ctypes.c_int)).contents.value = QUNS_RUNNING_D3D_FULL_SCREEN
+            return 0
+
+        fake_shell32.SHQueryUserNotificationState.side_effect = fake_query
+        self.assertEqual(
+            get_user_notification_state(shell32_backend=fake_shell32),
+            QUNS_RUNNING_D3D_FULL_SCREEN,
+        )
+
+        # Engine test:
+        # Cycle 1 & 2: QUNS_RUNNING_D3D_FULL_SCREEN + unfocused -> blocked, logged ONCE
+        # Cycle 3: QUNS_ACCEPTS_NOTIFICATIONS + unfocused -> allowed, resets log flag
+        # Cycle 4: QUNS_PRESENTATION_MODE + unfocused -> blocked, logs ONCE again
+        # Cycle 5: QUNS_BUSY + target Roblox ITSELF focused -> allowed!
+        scenarios = [
+            (QUNS_RUNNING_D3D_FULL_SCREEN, False),
+            (QUNS_BUSY, False),
+            (QUNS_ACCEPTS_NOTIFICATIONS, False),
+            (QUNS_PRESENTATION_MODE, False),
+            (QUNS_RUNNING_D3D_FULL_SCREEN, True),
+        ]
+        idx = {"n": 0}
+        logs: list[LogEvent] = []
+        skips: list[ActionSkippedEvent] = []
+        execs: list[ActionExecutedEvent] = []
+        done = threading.Event()
+
+        class GuardWin32(FakeWin32Backend):
+            def is_target_focused(self, mode, proc, title):
+                cur_i = min(idx["n"], len(scenarios) - 1)
+                self.focused = scenarios[cur_i][1]
+                return super().is_target_focused(mode, proc, title)
+
+            def get_user_notification_state(self):
+                cur_i = min(idx["n"], len(scenarios) - 1)
+                return scenarios[cur_i][0]
+
+        def on_ev(ev):
+            if isinstance(ev, LogEvent):
+                logs.append(ev)
+            elif isinstance(ev, ActionSkippedEvent):
+                skips.append(ev)
+                idx["n"] += 1
+                if idx["n"] >= len(scenarios):
+                    done.set()
+            elif isinstance(ev, ActionExecutedEvent):
+                execs.append(ev)
+                idx["n"] += 1
+                if idx["n"] >= len(scenarios):
+                    done.set()
+
+        w32 = GuardWin32(focused=False, allow_focus_switch=True)
+        eng = AntiAfkEngine(
+            on_event=on_ev,
+            input_backend=FakeInputBackend(),
+            win32_backend=w32,
+            rng=random.Random(1),
+        )
+        eng.AUTO_FOCUS_SETTLE_SEC = 0.0
+        eng._interruptible_wait = lambda _s: eng._stop_event.is_set()  # type: ignore[method-assign]
+
+        cfg = AppConfig(
+            actions=["space"],
+            interval_min=1,
+            interval_max=1,
+            hold_min=0.01,
+            hold_max=0.01,
+            check_focus=True,
+            auto_focus_target=True,
+            fullscreen_guard_enabled=True,
+        )
+        eng.start(cfg)
+        try:
+            self.assertTrue(done.wait(timeout=3.0))
+        finally:
+            eng.stop(wait=True, timeout=2.0)
+
+        self.assertEqual(len(skips), 3)  # cycles 1, 2, 4 blocked
+        self.assertEqual(len(execs), 2)  # cycles 3 (cleared) and 5 (Roblox itself fullscreen) executed
+        guard_logs = [lg for lg in logs if "fullscreen app active" in lg.message.lower()]
+        # Logged once for cycles 1+2, reset on cycle 3, logged once again on cycle 4 => strictly 2 logs
+        self.assertEqual(len(guard_logs), 2, f"Expected 2 pause-transition logs, got {[l.message for l in guard_logs]}")
+
+    def test_per_app_audio_mute_scopes_to_pid_preserves_manual_mute_and_handles_com_errors(self) -> None:
+        import sys
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.process_tools import (
+            AudioMuteResult,
+            RPC_E_CHANGED_MODE,
+            TargetAudioMuteController,
+            TargetProcessInfo,
+            _wasapi_set_pid_mute,
+        )
+        from app.ui import AntiAfkWindow
+
+        # 1. Pure controller test: preserves pre-existing manual mute, scopes strictly to PID, handles PID switch
+        sessions = {
+            1001: False,  # Roblox #1: unmuted beforehand
+            1002: True,   # Roblox #2: already manually muted beforehand
+            9999: False,  # Unrelated app (Discord/Spotify): must NEVER be touched
+        }
+        ops: list[tuple[int, bool]] = []
+
+        def fake_wasapi(pid: int, mute: bool) -> AudioMuteResult:
+            ops.append((pid, mute))
+            if pid not in sessions:
+                return AudioMuteResult(False, pid, False, None, False, f"No active WASAPI audio session found for PID {pid}.")
+            prior = sessions[pid]
+            sessions[pid] = mute
+            return AudioMuteResult(True, pid, mute, prior, True, f"{'Muted' if mute else 'Unmuted'} PID {pid}.")
+
+        ctrl = TargetAudioMuteController(set_pid_mute_fn=fake_wasapi)
+        r1 = ctrl.mute_pid(1001)
+        self.assertTrue(r1.ok)
+        self.assertTrue(sessions[1001])
+        self.assertFalse(sessions[9999])
+
+        # Switch to PID 1002 (which was ALREADY manually muted) -> restores 1001 to unmuted, mutes 1002
+        r2 = ctrl.mute_pid(1002)
+        self.assertTrue(r2.ok)
+        self.assertFalse(sessions[1001])
+        self.assertTrue(sessions[1002])
+        self.assertTrue(ctrl.prior_muted)
+
+        # Restore on Stop -> MUST preserve manual mute on PID 1002 (never unmute it!)
+        ops.clear()
+        r_restore = ctrl.restore()
+        self.assertTrue(r_restore.ok)
+        self.assertTrue(sessions[1002])
+        self.assertEqual(ops, [], "Must NOT call SetMute(False) when session was already manually muted")
+        self.assertFalse(sessions[9999])
+
+        # 2. COM failure & RPC_E_CHANGED_MODE handling in _wasapi_set_pid_mute
+        bad_ole = MagicMock()
+        bad_ole.CoInitializeEx.return_value = -2147467259  # E_FAIL
+        com_err = _wasapi_set_pid_mute(1001, True, ole32_backend=bad_ole)
+        self.assertFalse(com_err.ok)
+        self.assertIn("com initialization failed", com_err.message.lower())
+        bad_ole.CoUninitialize.assert_not_called()
+
+        changed_ole = MagicMock()
+        changed_ole.CoInitializeEx.return_value = RPC_E_CHANGED_MODE
+        changed_ole.CoCreateInstance.return_value = -2147467259  # stop after CoInit check
+        res_changed = _wasapi_set_pid_mute(1001, True, ole32_backend=changed_ole)
+        self.assertFalse(res_changed.ok)
+        changed_ole.CoUninitialize.assert_not_called()
+
+        # 3. UI graceful degradation on COM failure (logs once, never blocks Anti-AFK) + PID exit restore
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                target_box: list[TargetProcessInfo | None] = [
+                    TargetProcessInfo(10, 4444, "Roblox", "RobloxPlayerBeta.exe", 500.0)
+                ]
+                win._get_current_target_info = lambda: target_box[0]  # type: ignore[method-assign]
+                fake_engine = MagicMock()
+                fake_engine.is_running = False
+                win._engine = fake_engine
+                win.mute_audio_toggle.setChecked(True)
+
+                fail_res = AudioMuteResult(
+                    False, 4444, False, None, False, "WASAPI COM initialization failed (HRESULT 0x80004005)."
+                )
+                win._audio_muter = TargetAudioMuteController(set_pid_mute_fn=lambda _p, _m: fail_res)
+
+                # Start MUST succeed even when WASAPI COM fails, and warn once without spamming on polls
+                win.toggle_running()
+                fake_engine.start.assert_called_once()
+                fake_engine.is_running = True
+                win._poll_target_ram()
+                win._poll_target_ram()
+                warn_lines = [
+                    ln for ln in win._log_buffer.lines() if "wasapi com initialization failed" in ln.lower()
+                ]
+                self.assertEqual(len(warn_lines), 1)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+
+class TestV11Stage3MultiProfile(unittest.TestCase):
+    """Tests for v1.1.0 Stage 3: Lightweight Multi-Profile (--config <path>)."""
+
+    def test_default_path_and_mutex_unchanged_and_explicit_default_matches(self) -> None:
+        from app.config import get_default_config_path, resolve_config_path
+        from app.win32_utils import DEFAULT_INSTANCE_MUTEX_NAME, build_instance_mutex_name
+
+        default_path = get_default_config_path().resolve(strict=False)
+        self.assertEqual(resolve_config_path(None), default_path)
+        self.assertEqual(build_instance_mutex_name(None), DEFAULT_INSTANCE_MUTEX_NAME)
+
+        # Explicit --config pointing to default config.json (even mixed slashes/casing) keeps exact default mutex
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_default = Path(tmpdir) / "config.json"
+            resolved_explicit = resolve_config_path(str(fake_default), default_path=fake_default)
+            self.assertEqual(resolved_explicit, fake_default.resolve(strict=False))
+            self.assertEqual(
+                build_instance_mutex_name(resolved_explicit, default_config_path=fake_default),
+                DEFAULT_INSTANCE_MUTEX_NAME,
+            )
+            # Case/separator variant of default path on Windows still matches default mutex
+            alt_case_default = str(fake_default).replace("\\", "/").upper()
+            self.assertEqual(
+                build_instance_mutex_name(alt_case_default, default_config_path=fake_default),
+                DEFAULT_INSTANCE_MUTEX_NAME,
+            )
+
+    def test_custom_profile_nonexistent_start_reload_temp_and_bak_isolation(self) -> None:
+        import sys
+        import tempfile as tf_mod
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.config import (
+            AppConfig,
+            load_config_with_status,
+            resolve_config_path,
+            save_config,
+        )
+        from app.ui import AntiAfkWindow
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            default_cfg = base / "config.json"
+            alt_cfg = base / "alt.json"
+
+            # Valid nonexistent .json path is allowed and starts with default AppConfig
+            resolved = resolve_config_path(str(alt_cfg), default_path=default_cfg)
+            self.assertEqual(resolved, alt_cfg.resolve(strict=False))
+            self.assertFalse(resolved.exists())
+
+            initial_load = load_config_with_status(resolved)
+            self.assertFalse(initial_load.recovered)
+            self.assertEqual(initial_load.config, AppConfig())
+
+            # Atomic save uses profile-scoped temp prefix (".alt.json.") in same parent dir
+            seen_prefixes: list[tuple[str, str]] = []
+            orig_mkstemp = tf_mod.mkstemp
+
+            def spy_mkstemp(*args, **kwargs):
+                seen_prefixes.append((kwargs.get("prefix", ""), kwargs.get("dir", "")))
+                return orig_mkstemp(*args, **kwargs)
+
+            custom = AppConfig(interval_min=45, interval_max=95, anti_pattern_profile="simulator")
+            with patch.object(tf_mod, "mkstemp", side_effect=spy_mkstemp):
+                self.assertTrue(save_config(custom, resolved))
+            self.assertEqual(len(seen_prefixes), 1)
+            self.assertEqual(seen_prefixes[0][0], ".alt.json.")
+            self.assertEqual(Path(seen_prefixes[0][1]).resolve(), base.resolve())
+
+            reloaded = load_config_with_status(resolved)
+            self.assertFalse(reloaded.recovered)
+            self.assertEqual(reloaded.config.interval_min, 45)
+            self.assertEqual(reloaded.config.anti_pattern_profile, "simulator")
+
+            # Corrupt alt.json -> creates alt.json.bak, never config.json.bak
+            resolved.write_text("{corrupt", encoding="utf-8")
+            rec = load_config_with_status(resolved)
+            self.assertTrue(rec.recovered)
+            self.assertTrue((base / "alt.json.bak").is_file())
+            self.assertFalse((base / "config.json.bak").exists())
+
+            # UI cue displays custom profile filename in window title and frameless title bar
+            qt_app = QApplication.instance() or QApplication(sys.argv)
+            win = AntiAfkWindow(config_path=resolved)
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                self.assertIn("alt.json", win.windowTitle())
+                self.assertIn("alt.json", win._custom_title_bar.title_label.text())
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_invalid_config_paths_rejected_with_nonzero_exit(self) -> None:
+        import main as main_mod
+        from app.config import resolve_config_path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            existing_dir = base / "subdir"
+            existing_dir.mkdir()
+            nonexistent_parent = base / "no_such_dir" / "profile.json"
+
+            bad_paths = [
+                "",
+                "   ",
+                str(existing_dir),
+                str(base / "alt.txt"),
+                str(base / "alt"),
+                str(base / ".json"),
+                str(nonexistent_parent),
+                str(base / "NUL.json"),
+                str(base / "CON.json"),
+                str(base / "com1.profile.json"),
+                str(base / "alt.json."),
+                str(base / "alt.json "),
+                str(base) + "/",
+            ]
+            for raw in bad_paths:
+                with self.assertRaises(ValueError, msg=f"Expected ValueError for {raw!r}"):
+                    resolve_config_path(raw)
+
+            # End-to-end main(argv=["--config", ...]) returns non-zero (2) without falling back
+            with patch.object(main_mod, "_report_startup_error") as mock_err:
+                rc = main_mod.main(argv=["--config", str(base / "NUL.json")])
+            self.assertEqual(rc, 2)
+            mock_err.assert_called_once()
+            self.assertIn("NUL", mock_err.call_args.args[1].upper())
+
+    def test_deterministic_mutex_derivation_and_normalization(self) -> None:
+        from app.win32_utils import DEFAULT_INSTANCE_MUTEX_NAME, build_instance_mutex_name
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            default_p = base / "config.json"
+            p1 = base / "profile_a.json"
+            p2 = base / "profile_b.json"
+
+            m1 = build_instance_mutex_name(p1, default_config_path=default_p)
+            m2 = build_instance_mutex_name(p2, default_config_path=default_p)
+
+            self.assertTrue(m1.startswith(f"{DEFAULT_INSTANCE_MUTEX_NAME}_"))
+            self.assertTrue(m2.startswith(f"{DEFAULT_INSTANCE_MUTEX_NAME}_"))
+            self.assertNotEqual(m1, m2)
+            self.assertNotEqual(m1, DEFAULT_INSTANCE_MUTEX_NAME)
+
+            # Windows case and slash separator normalization yields identical mutex name
+            p1_variant = str(p1).replace("\\", "/").upper()
+            m1_variant = build_instance_mutex_name(p1_variant, default_config_path=default_p)
+            self.assertEqual(m1, m1_variant)
+
+    def test_main_argv_parsing_strips_custom_flags_without_mutating_sys_argv(self) -> None:
+        import sys
+        import main as main_mod
+        from PySide6 import QtWidgets
+        from app import ui as ui_mod
+        from app.win32_utils import build_instance_mutex_name
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            alt_cfg = Path(tmpdir) / "farm.json"
+            orig_sys_argv = list(sys.argv)
+            passed_argv = [
+                "--config",
+                str(alt_cfg),
+                "--allow-multiple",
+                "-style",
+                "Fusion",
+            ]
+
+            parsed, remaining = main_mod._parse_args(passed_argv)
+            self.assertEqual(parsed.config, str(alt_cfg))
+            self.assertTrue(parsed.allow_multiple)
+            self.assertEqual(remaining, ["-style", "Fusion"])
+            self.assertEqual(sys.argv, orig_sys_argv)
+
+            # Verify main(argv=...) passes only remaining args to QApplication,
+            # wires scoped mutex name to SingleInstanceGuard, and passes config_path to AntiAfkWindow
+            captured_qt_argv: list[list[str]] = []
+            captured_mutex: list[str] = []
+            captured_cfg: list[Path] = []
+
+            class FakeQApp:
+                @staticmethod
+                def setHighDpiScaleFactorRoundingPolicy(_p):
+                    pass
+
+                @staticmethod
+                def instance():
+                    return None
+
+                def __init__(self, argv):
+                    captured_qt_argv.append(list(argv))
+
+                def setApplicationName(self, _n):
+                    pass
+
+                def setStyle(self, _s):
+                    pass
+
+                def setQuitOnLastWindowClosed(self, _v):
+                    pass
+
+                def setWindowIcon(self, _i):
+                    pass
+
+                def exec(self):
+                    return 0
+
+            class FakeGuard:
+                def __init__(self, mutex_name=""):
+                    captured_mutex.append(mutex_name)
+
+                def acquire(self):
+                    return True
+
+                def release(self):
+                    pass
+
+            class FakeWindow:
+                def __init__(self, config_path=None):
+                    captured_cfg.append(Path(config_path))
+
+                def setWindowIcon(self, _i):
+                    pass
+
+                def show_initial(self):
+                    pass
+
+            with (
+                patch.object(QtWidgets, "QApplication", FakeQApp),
+                patch.object(main_mod, "SingleInstanceGuard", FakeGuard),
+                patch.object(ui_mod, "AntiAfkWindow", FakeWindow),
+                patch.object(main_mod, "set_dpi_awareness"),
+                patch.object(main_mod, "_set_windows_app_user_model_id"),
+                patch.object(main_mod, "get_app_icon_path", return_value=None),
+                patch("app.theme.apply_dark_palette"),
+            ):
+                rc = main_mod.main(argv=["--config", str(alt_cfg), "-platform", "windows"])
+
+            self.assertEqual(rc, 0)
+            self.assertEqual(sys.argv, orig_sys_argv)
+            self.assertEqual(captured_qt_argv[0][1:], ["-platform", "windows"])
+            self.assertNotIn("--config", captured_qt_argv[0])
+            self.assertEqual(captured_cfg, [alt_cfg.resolve(strict=False)])
+            self.assertEqual(captured_mutex, [build_instance_mutex_name(alt_cfg)])
+
+
+class TestV11Stage4SnapshotAndErrorCodeReader(unittest.TestCase):
+    """Tests for v1.1.0 Stage 4: Heartbeat Proof-of-Life Snapshot & Smart Error-Code Reader."""
+
+    def test_config_stage4_backward_compat_and_validation(self) -> None:
+        from app.config import DISCONNECT_DETECTION_MODES, AppConfig
+
+        old_dict = {
+            "actions": ["space"],
+            "interval_min": 180,
+            "interval_max": 300,
+        }
+        cfg = AppConfig.from_dict(old_dict)
+        self.assertFalse(cfg.webhook_heartbeat_snapshot)
+        self.assertEqual(cfg.disconnect_detection_mode, "crop")
+        self.assertEqual(cfg.validate(), [])
+
+        for mode in DISCONNECT_DETECTION_MODES:
+            c = AppConfig(webhook_heartbeat_snapshot=True, disconnect_detection_mode=mode)
+            self.assertEqual(c.validate(), [])
+
+        bad_snap = AppConfig(webhook_heartbeat_snapshot="yes")  # type: ignore[arg-type]
+        self.assertTrue(any("snapshot" in e.lower() for e in bad_snap.validate()))
+
+        bad_mode = AppConfig(disconnect_detection_mode="tesseract")
+        self.assertTrue(any("disconnect detection mode" in e.lower() for e in bad_mode.validate()))
+
+    def test_snapshot_in_memory_downscale_byte_cap_and_black_frame_rejection(self) -> None:
+        import io
+        from PIL import Image, ImageDraw
+        from app.webhooks import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_WIDTH, compress_snapshot_in_memory
+
+        # Non-black 1920x1080 image -> downscaled to <= 960px wide JPEG under cap, strictly in memory
+        img = Image.new("RGB", (1920, 1080), (24, 48, 96))
+        draw = ImageDraw.Draw(img)
+        draw.rectangle([100, 100, 1800, 980], fill=(220, 160, 40), outline=(255, 255, 255), width=8)
+        result = compress_snapshot_in_memory(img)
+        self.assertIsNotNone(result)
+        raw, fname, mime = result  # type: ignore[misc]
+        self.assertEqual(fname, "heartbeat.jpg")
+        self.assertEqual(mime, "image/jpeg")
+        self.assertGreater(len(raw), 0)
+        self.assertLessEqual(len(raw), MAX_SNAPSHOT_BYTES)
+        with Image.open(io.BytesIO(raw)) as decoded:
+            self.assertEqual(decoded.format, "JPEG")
+            self.assertLessEqual(decoded.width, MAX_SNAPSHOT_WIDTH)
+            self.assertEqual(decoded.height, 540)
+
+        # Solid-black frame is rejected cleanly
+        black = Image.new("RGB", (800, 600), (0, 0, 0))
+        self.assertIsNone(compress_snapshot_in_memory(black))
+
+        # Near-black frame (all channels <= 2) is rejected cleanly
+        near_black = Image.new("RGB", (800, 600), (1, 2, 0))
+        self.assertIsNone(compress_snapshot_in_memory(near_black))
+
+        # Impossible byte cap returns None cleanly instead of raising
+        self.assertIsNone(compress_snapshot_in_memory(img, max_bytes=32))
+
+    def test_capture_target_snapshot_fallbacks_never_unhide_or_steal_focus(self) -> None:
+        from PIL import Image
+        from app.webhooks import capture_target_snapshot_bytes
+
+        grab_calls: list[tuple[int, int, int, int]] = []
+
+        def fake_grab(bbox: tuple[int, int, int, int]):
+            grab_calls.append(bbox)
+            return Image.new("RGB", (1600, 900), (60, 140, 210))
+
+        # Missing hwnd -> None without grabbing
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                None,
+                get_rect_fn=lambda _h: (0, 0, 800, 600),
+                is_visible_fn=lambda _h: True,
+                is_iconic_fn=lambda _h: False,
+                grab_fn=fake_grab,
+            )
+        )
+        # Hidden window -> None without grabbing
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                1001,
+                is_hidden=True,
+                get_rect_fn=lambda _h: (0, 0, 800, 600),
+                is_visible_fn=lambda _h: True,
+                is_iconic_fn=lambda _h: False,
+                grab_fn=fake_grab,
+            )
+        )
+        # Not visible -> None
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                1001,
+                get_rect_fn=lambda _h: (0, 0, 800, 600),
+                is_visible_fn=lambda _h: False,
+                is_iconic_fn=lambda _h: False,
+                grab_fn=fake_grab,
+            )
+        )
+        # Minimized (iconic) -> None
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                1001,
+                get_rect_fn=lambda _h: (0, 0, 800, 600),
+                is_visible_fn=lambda _h: True,
+                is_iconic_fn=lambda _h: True,
+                grab_fn=fake_grab,
+            )
+        )
+        self.assertEqual(grab_calls, [])
+
+        # Solid-black capture -> None
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                1001,
+                get_rect_fn=lambda _h: (10, 20, 810, 620),
+                is_visible_fn=lambda _h: True,
+                is_iconic_fn=lambda _h: False,
+                grab_fn=lambda _b: Image.new("RGB", (800, 600), (0, 0, 0)),
+            )
+        )
+
+        # Grab exception -> None
+        def raising_grab(_b):
+            raise RuntimeError("screen capture denied")
+
+        self.assertIsNone(
+            capture_target_snapshot_bytes(
+                1001,
+                get_rect_fn=lambda _h: (10, 20, 810, 620),
+                is_visible_fn=lambda _h: True,
+                is_iconic_fn=lambda _h: False,
+                grab_fn=raising_grab,
+            )
+        )
+
+        # Visible non-minimized window -> captures ONLY client rect bbox
+        res = capture_target_snapshot_bytes(
+            1001,
+            get_rect_fn=lambda _h: (100, 50, 1700, 950),
+            is_visible_fn=lambda _h: True,
+            is_iconic_fn=lambda _h: False,
+            grab_fn=fake_grab,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(grab_calls, [(100, 50, 1700, 950)])
+
+    def test_multipart_webhook_format_and_hardening(self) -> None:
+        import email.message
+        import urllib.error
+        from app.webhooks import (
+            build_embed_payload,
+            encode_multipart_webhook_body,
+            post_webhook_payload,
+        )
+
+        valid_url = "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+        base_payload = build_embed_payload("heartbeat", "Session Heartbeat", "Uptime 01:00:00")
+        jpeg_stub = b"\xff\xd8\xff\xe0FAKEJPEGDATA\xff\xd9"
+
+        body, content_type = encode_multipart_webhook_body(
+            base_payload, jpeg_stub, "heartbeat.jpg", "image/jpeg", boundary="TestBoundary123"
+        )
+        self.assertEqual(content_type, "multipart/form-data; boundary=TestBoundary123")
+        # Caller payload was NOT mutated
+        self.assertNotIn("image", base_payload["embeds"][0])
+        self.assertIn(b'name="payload_json"', body)
+        self.assertIn(b'"attachment://heartbeat.jpg"', body)
+        self.assertIn(b'name="files[0]"; filename="heartbeat.jpg"', body)
+        self.assertIn(b"Content-Type: image/jpeg", body)
+        self.assertIn(jpeg_stub, body)
+
+        # Invalid URL rejected even when attachment is provided
+        ok_bad, msg_bad = post_webhook_payload(
+            "http://127.0.0.1/api/webhooks/1/secret",
+            base_payload,
+            attachment=(jpeg_stub, "heartbeat.jpg", "image/jpeg"),
+        )
+        self.assertFalse(ok_bad)
+        self.assertIn("Invalid", msg_bad)
+
+        # HTTP 429 retry/backoff preserves multipart attachment and succeeds on retry
+        seen_requests: list[tuple[str, bytes]] = []
+        sleeps: list[float] = []
+
+        class _OkResp:
+            status = 204
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def fake_urlopen(req, timeout=5.0):
+            seen_requests.append((req.get_header("Content-type"), req.data))
+            if len(seen_requests) == 1:
+                hdrs = email.message.Message()
+                hdrs["Retry-After"] = "1.5"
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", hdrs, None)
+            return _OkResp()
+
+        ok_429, _msg_429 = post_webhook_payload(
+            valid_url,
+            base_payload,
+            attachment=(jpeg_stub, "heartbeat.jpg", "image/jpeg"),
+            urlopen_fn=fake_urlopen,
+            sleep_fn=lambda s: sleeps.append(s),
+        )
+        self.assertTrue(ok_429)
+        self.assertEqual(len(seen_requests), 2)
+        self.assertEqual(sleeps, [1.5])
+        self.assertTrue(seen_requests[0][0].startswith("multipart/form-data; boundary="))
+        self.assertEqual(seen_requests[0][1], seen_requests[1][1])
+
+        # Redirect blocked cleanly without leaking token
+        def redirect_urlopen(req, timeout=5.0):
+            raise urllib.error.HTTPError(req.full_url, 302, "Found", email.message.Message(), None)
+
+        ok_redir, msg_redir = post_webhook_payload(
+            valid_url,
+            base_payload,
+            attachment=(jpeg_stub, "heartbeat.jpg", "image/jpeg"),
+            urlopen_fn=redirect_urlopen,
+        )
+        self.assertFalse(ok_redir)
+        self.assertIn("302", msg_redir)
+        self.assertNotIn("AbCdEfGhIjKlMnOpQrStUvWxYz", msg_redir)
+
+    def test_ui_heartbeat_snapshot_fallback_to_text_only(self) -> None:
+        import sys
+        from unittest.mock import PropertyMock
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app import ui as ui_mod
+        from app.ui import AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                win._config.webhook_url = (
+                    "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz012345"
+                )
+                win._config.webhook_heartbeat_snapshot = True
+                notify_calls: list[dict[str, object]] = []
+
+                def fake_notify(url, event_type, title, description, fields=None, attachment=None):
+                    notify_calls.append(
+                        {"event_type": event_type, "title": title, "attachment": attachment}
+                    )
+
+                win._webhooks.notify = fake_notify  # type: ignore[method-assign]
+                win._get_current_target_hwnd = lambda: 7777  # type: ignore[method-assign]
+
+                with (
+                    patch.object(type(win._engine), "is_running", new_callable=PropertyMock, return_value=True),
+                    patch.object(ui_mod, "capture_target_snapshot_bytes", return_value=None),
+                ):
+                    win._send_heartbeat_webhook()
+
+                self.assertEqual(len(notify_calls), 1)
+                self.assertEqual(notify_calls[0]["event_type"], "heartbeat")
+                self.assertIsNone(notify_calls[0]["attachment"])
+
+                stub_att = (b"\xff\xd8\xff\xd9", "heartbeat.jpg", "image/jpeg")
+                with (
+                    patch.object(type(win._engine), "is_running", new_callable=PropertyMock, return_value=True),
+                    patch.object(ui_mod, "capture_target_snapshot_bytes", return_value=stub_att),
+                ):
+                    win._send_heartbeat_webhook()
+
+                self.assertEqual(len(notify_calls), 2)
+                self.assertEqual(notify_calls[1]["attachment"], stub_att)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_parse_roblox_error_code_and_policy_table(self) -> None:
+        from app.reconnect import evaluate_disconnect_code, parse_roblox_error_code
+
+        self.assertEqual(parse_roblox_error_code("Disconnected\nPlease check your internet connection.\n(Error Code: 277)"), 277)
+        self.assertEqual(parse_roblox_error_code("Failed to connect to the Game. Error Code 279"), 279)
+        self.assertEqual(parse_roblox_error_code("Same account launched experience from different device. (Error Code: 264)"), 264)
+        self.assertEqual(parse_roblox_error_code("You were kicked from this experience: idle 20 minutes (error code: 278)"), 278)
+        self.assertEqual(parse_roblox_error_code("You were kicked by experience script. Error Code - 267"), 267)
+
+        # Non-matching / noisy chat text
+        self.assertIsNone(parse_roblox_error_code(""))
+        self.assertIsNone(parse_roblox_error_code("Player said: I got 277 coins today!"))
+        self.assertIsNone(parse_roblox_error_code("Error Code: 99"))
+        self.assertIsNone(parse_roblox_error_code("Error Code: 1234"))
+        self.assertIsNone(parse_roblox_error_code(None))  # type: ignore[arg-type]
+
+        # Policy mapping
+        for code in (277, 279):
+            d = evaluate_disconnect_code(code)
+            self.assertEqual(d.action, "relaunch")
+            self.assertFalse(d.stop_monitor)
+
+        d264 = evaluate_disconnect_code(264)
+        self.assertEqual(d264.action, "stop_reconnect")
+        self.assertTrue(d264.stop_monitor)
+
+        d278 = evaluate_disconnect_code(278, last_interval_sec=840)
+        self.assertEqual(d278.action, "warn_idle_stop")
+        self.assertTrue(d278.stop_monitor)
+        self.assertIn("840s", d278.message)
+
+        d267 = evaluate_disconnect_code(267)
+        self.assertEqual(d267.action, "pause_manual")
+        self.assertTrue(d267.stop_monitor)
+        self.assertIn("manual review", d267.message.lower())
+
+    def test_reconnect_monitor_ocr_policies_277_264_278_267(self) -> None:
+        from app import win32_utils
+        from app.reconnect import OcrBackend, ReconnectConfig, ReconnectMonitor
+
+        class FakeOcr(OcrBackend):
+            name = "fake-ocr"
+
+            def __init__(self, text: str) -> None:
+                self._text = text
+
+            def is_available(self) -> bool:
+                return True
+
+            def extract_text(self, _image) -> str:
+                return self._text
+
+        fake_win = win32_utils.WindowInfo(hwnd=555, title="Roblox", process_name="RobloxPlayerBeta.exe")
+        valid_url = "roblox://experiences/start?placeId=123456"
+
+        with patch.object(win32_utils, "get_client_rect_screen", return_value=(0, 0, 1280, 720)):
+            # 1) Code 277 -> triggers relaunch
+            launched: list[str] = []
+            relaunched = threading.Event()
+            mon277 = ReconnectMonitor(
+                on_relaunch=lambda _r: relaunched.set(),
+                find_window_fn=lambda *_a: fake_win,
+                launcher_fn=lambda u: launched.append(u),
+                ocr_backend=FakeOcr("Lost connection to game server (Error Code: 277)"),
+                dialog_grab_fn=lambda _b: object(),
+            )
+            ok, _ = mon277.start(
+                ReconnectConfig(
+                    enabled=True,
+                    target_url=valid_url,
+                    detection_mode="ocr",
+                    poll_interval_sec=0.05,
+                    cooldown_sec=5.0,
+                )
+            )
+            self.assertTrue(ok)
+            self.assertTrue(relaunched.wait(timeout=2.0))
+            mon277.stop()
+            self.assertEqual(launched, [valid_url])
+
+            # 2) Code 264 -> auto-stops monitor, fires policy alert, NEVER launches URL
+            launched_264: list[str] = []
+            alerts_264: list[object] = []
+            alert_evt_264 = threading.Event()
+            mon264 = ReconnectMonitor(
+                on_policy_alert=lambda d: (alerts_264.append(d), alert_evt_264.set()),
+                find_window_fn=lambda *_a: fake_win,
+                launcher_fn=lambda u: launched_264.append(u),
+                ocr_backend=FakeOcr("Same account launched (Error Code: 264)"),
+                dialog_grab_fn=lambda _b: object(),
+            )
+            mon264.start(
+                ReconnectConfig(
+                    enabled=True,
+                    target_url=valid_url,
+                    detection_mode="ocr",
+                    poll_interval_sec=0.05,
+                )
+            )
+            self.assertTrue(alert_evt_264.wait(timeout=2.0))
+            if mon264._thread is not None:
+                mon264._thread.join(timeout=2.0)
+            self.assertFalse(mon264.is_running)
+            self.assertEqual(launched_264, [])
+            self.assertEqual(alerts_264[0].code, 264)  # type: ignore[attr-defined]
+            mon264.stop()
+
+            # 3) Code 278 -> reports last AFK interval and stops monitor safely
+            launched_278: list[str] = []
+            alerts_278: list[object] = []
+            alert_evt_278 = threading.Event()
+            mon278 = ReconnectMonitor(
+                on_policy_alert=lambda d: (alerts_278.append(d), alert_evt_278.set()),
+                find_window_fn=lambda *_a: fake_win,
+                launcher_fn=lambda u: launched_278.append(u),
+                ocr_backend=FakeOcr("Disconnected due to 20 minutes idle (Error Code: 278)"),
+                last_interval_getter=lambda: 915,
+                dialog_grab_fn=lambda _b: object(),
+            )
+            mon278.start(
+                ReconnectConfig(
+                    enabled=True,
+                    target_url=valid_url,
+                    detection_mode="ocr",
+                    poll_interval_sec=0.05,
+                )
+            )
+            self.assertTrue(alert_evt_278.wait(timeout=2.0))
+            if mon278._thread is not None:
+                mon278._thread.join(timeout=2.0)
+            self.assertFalse(mon278.is_running)
+            self.assertEqual(launched_278, [])
+            self.assertEqual(alerts_278[0].code, 278)  # type: ignore[attr-defined]
+            self.assertIn("915s", alerts_278[0].message)  # type: ignore[attr-defined]
+            mon278.stop()
+
+            # 4) Code 267 -> pauses reconnect and flags manual review
+            launched_267: list[str] = []
+            alerts_267: list[object] = []
+            alert_evt_267 = threading.Event()
+            mon267 = ReconnectMonitor(
+                on_policy_alert=lambda d: (alerts_267.append(d), alert_evt_267.set()),
+                find_window_fn=lambda *_a: fake_win,
+                launcher_fn=lambda u: launched_267.append(u),
+                ocr_backend=FakeOcr("Kicked by server script (Error Code: 267)"),
+                dialog_grab_fn=lambda _b: object(),
+            )
+            mon267.start(
+                ReconnectConfig(
+                    enabled=True,
+                    target_url=valid_url,
+                    detection_mode="ocr",
+                    poll_interval_sec=0.05,
+                )
+            )
+            self.assertTrue(alert_evt_267.wait(timeout=2.0))
+            if mon267._thread is not None:
+                mon267._thread.join(timeout=2.0)
+            self.assertFalse(mon267.is_running)
+            self.assertEqual(launched_267, [])
+            self.assertEqual(alerts_267[0].code, 267)  # type: ignore[attr-defined]
+            self.assertIn("manual review", alerts_267[0].message.lower())  # type: ignore[attr-defined]
+            mon267.stop()
+
+    def test_reconnect_monitor_ocr_unavailable_falls_back_to_crop(self) -> None:
+        from app import win32_utils
+        from app.reconnect import ReconnectConfig, ReconnectMonitor, UnavailableOcrBackend
+
+        fake_win = win32_utils.WindowInfo(hwnd=888, title="Roblox", process_name="RobloxPlayerBeta.exe")
+        valid_url = "https://www.roblox.com/games/123456"
+        logs: list[str] = []
+        launched: list[str] = []
+        relaunch_evt = threading.Event()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            crop_file = Path(tmpdir) / "ref.png"
+            crop_file.write_bytes(b"PNG")
+
+            mon = ReconnectMonitor(
+                on_log=lambda m: logs.append(m),
+                on_relaunch=lambda _r: relaunch_evt.set(),
+                find_window_fn=lambda *_a: fake_win,
+                launcher_fn=lambda u: launched.append(u),
+                ocr_backend=UnavailableOcrBackend(),
+                crop_match_fn=lambda _hwnd, _path: True,
+            )
+            ok, _ = mon.start(
+                ReconnectConfig(
+                    enabled=True,
+                    target_url=valid_url,
+                    use_crop_check=True,
+                    crop_path=crop_file,
+                    detection_mode="ocr",
+                    poll_interval_sec=0.05,
+                    cooldown_sec=5.0,
+                )
+            )
+            self.assertTrue(ok)
+            self.assertTrue(relaunch_evt.wait(timeout=2.0))
+            mon.stop()
+
+        self.assertEqual(launched, [valid_url])
+        fallback_logs = [m for m in logs if "falling back to crop" in m.lower()]
+        self.assertEqual(len(fallback_logs), 1)
+
+
+class TestV11Stage45HiddenTargetWarningGuard(unittest.TestCase):
+    """Tests for v1.1.0 Stage 4.5: Hidden-Target Warning Guard (no Auto-Peek)."""
+
+    def _make_fake_vis(self, initial_hwnd: int | None = None):
+        state = {"hwnd": initial_hwnd}
+        fake_vis = MagicMock()
+        type(fake_vis).is_hidden = property(lambda _s: state["hwnd"] is not None)
+        type(fake_vis).hidden_hwnd = property(lambda _s: state["hwnd"])
+
+        def _hide(hwnd: int) -> bool:
+            state["hwnd"] = hwnd
+            return True
+
+        def _restore() -> bool:
+            if state["hwnd"] is None:
+                return False
+            state["hwnd"] = None
+            return True
+
+        fake_vis.hide_window.side_effect = _hide
+        fake_vis.restore_window.side_effect = _restore
+        fake_vis.restore_if_hidden.side_effect = _restore
+        return fake_vis, state
+
+    def _count_hidden_warnings(self, win) -> int:
+        from app.ui import _HIDDEN_TARGET_WARNING_TEXT
+
+        return sum(1 for line in win._log_buffer.lines() if _HIDDEN_TARGET_WARNING_TEXT in line)
+
+    def test_start_while_hidden_warns_once_and_no_poll_spam(self) -> None:
+        import sys
+        from unittest.mock import PropertyMock
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.process_tools import TargetProcessInfo
+        from app.ui import _HIDDEN_TARGET_WARNING_TEXT, AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                fake_vis, _state = self._make_fake_vis(initial_hwnd=9100)
+                win._visibility_ctrl = fake_vis
+                running_flag = {"val": False}
+                engine_state = {"val": EngineState.IDLE}
+
+                def fake_start(_cfg):
+                    running_flag["val"] = True
+                    engine_state["val"] = EngineState.RUNNING
+
+                win._engine.start = fake_start  # type: ignore[method-assign]
+                win._get_current_target_info = lambda: TargetProcessInfo(  # type: ignore[method-assign]
+                    hwnd=9100, pid=4100, title="Roblox", process_name="RobloxPlayerBeta.exe", working_set_mb=420.0
+                )
+
+                with (
+                    patch.object(
+                        type(win._engine),
+                        "is_running",
+                        new_callable=PropertyMock,
+                        side_effect=lambda: running_flag["val"],
+                    ),
+                    patch.object(
+                        type(win._engine),
+                        "state",
+                        new_callable=PropertyMock,
+                        side_effect=lambda: engine_state["val"],
+                    ),
+                ):
+                    win.toggle_running()
+                    self.assertTrue(win._hidden_afk_warned)
+                    self.assertEqual(win.state_caption.text(), _HIDDEN_TARGET_WARNING_TEXT)
+                    self.assertEqual(self._count_hidden_warnings(win), 1)
+                    # Strictly no Auto-Peek: never auto-restores hidden target
+                    fake_vis.restore_window.assert_not_called()
+
+                    # Queued engine events & repeated polling ticks while still hidden must NOT spam
+                    win._handle_engine_event_ui(StateChangedEvent(EngineState.RUNNING, "Running"))
+                    win._handle_engine_event_ui(
+                        StateChangedEvent(EngineState.WAITING_FOCUS, "Waiting for RobloxPlayerBeta.exe...")
+                    )
+                    win._poll_target_ram()
+                    win._poll_target_ram()
+                    self.assertEqual(self._count_hidden_warnings(win), 1)
+                    self.assertEqual(win.state_caption.text(), _HIDDEN_TARGET_WARNING_TEXT)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_hide_while_running_warns_once_and_resets_on_restore_recover_exit_and_stop(self) -> None:
+        import sys
+        from unittest.mock import PropertyMock
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.process_tools import TargetProcessInfo
+        from app import ui as ui_mod
+        from app.ui import _HIDDEN_TARGET_WARNING_TEXT, AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                fake_vis, state = self._make_fake_vis(initial_hwnd=None)
+                win._visibility_ctrl = fake_vis
+                game_info = TargetProcessInfo(
+                    hwnd=9200, pid=4200, title="Roblox", process_name="RobloxPlayerBeta.exe", working_set_mb=500.0
+                )
+                current_info = {"val": game_info}
+                win._get_current_target_info = lambda: current_info["val"]  # type: ignore[method-assign]
+
+                running_flag = {"val": True}
+                engine_state = {"val": EngineState.RUNNING}
+
+                def fake_stop(wait=False):
+                    running_flag["val"] = False
+                    engine_state["val"] = EngineState.IDLE
+
+                win._engine.stop = fake_stop  # type: ignore[method-assign]
+
+                with (
+                    patch.object(
+                        type(win._engine),
+                        "is_running",
+                        new_callable=PropertyMock,
+                        side_effect=lambda: running_flag["val"],
+                    ),
+                    patch.object(
+                        type(win._engine),
+                        "state",
+                        new_callable=PropertyMock,
+                        side_effect=lambda: engine_state["val"],
+                    ),
+                    patch.object(ui_mod, "restore_orphaned_hidden_windows", return_value=0),
+                ):
+                    win._handle_engine_event_ui(StateChangedEvent(EngineState.RUNNING, ""))
+                    self.assertFalse(win._hidden_afk_warned)
+                    self.assertEqual(self._count_hidden_warnings(win), 0)
+
+                    # 1) Hide Game while running -> warns once + updates caption
+                    win.toggle_target_window_visibility()
+                    self.assertTrue(win._hidden_afk_warned)
+                    self.assertEqual(self._count_hidden_warnings(win), 1)
+                    self.assertEqual(win.state_caption.text(), _HIDDEN_TARGET_WARNING_TEXT)
+
+                    # Repeated poll ticks do not spam
+                    win._poll_target_ram()
+                    win._poll_target_ram()
+                    self.assertEqual(self._count_hidden_warnings(win), 1)
+
+                    # 2) Restore Game -> resets flag + restores normal status caption
+                    win.toggle_target_window_visibility()
+                    self.assertFalse(win._hidden_afk_warned)
+                    self.assertEqual(win.state_caption.text(), "Next action countdown")
+
+                    # Hide again -> fresh warning (count == 2)
+                    win.toggle_target_window_visibility()
+                    self.assertTrue(win._hidden_afk_warned)
+                    self.assertEqual(self._count_hidden_warnings(win), 2)
+
+                    # 3) Recover -> resets flag + restores normal status caption
+                    win._recover_hidden_target_windows()
+                    self.assertFalse(win._hidden_afk_warned)
+                    self.assertEqual(win.state_caption.text(), "Next action countdown")
+
+                    # Hide again -> fresh warning (count == 3)
+                    win.toggle_target_window_visibility()
+                    self.assertTrue(win._hidden_afk_warned)
+                    self.assertEqual(self._count_hidden_warnings(win), 3)
+
+                    # 4) Hidden target exits/crashes -> poll resets Hide button, flag, and caption
+                    state["hwnd"] = None
+                    current_info["val"] = None
+                    win._poll_target_ram()
+                    self.assertEqual(win.hide_toggle_btn.text(), "Hide Game")
+                    self.assertFalse(win._hidden_afk_warned)
+                    self.assertEqual(win.state_caption.text(), "Next action countdown")
+
+                    # Target returns & gets hidden again -> fresh warning (count == 4)
+                    current_info["val"] = game_info
+                    win.toggle_target_window_visibility()
+                    self.assertTrue(win._hidden_afk_warned)
+                    self.assertEqual(self._count_hidden_warnings(win), 4)
+
+                    # 5) Stop -> resets flag cleanly
+                    win.toggle_running()
+                    self.assertFalse(win._hidden_afk_warned)
+                    win._handle_engine_event_ui(StateChangedEvent(EngineState.IDLE, "Stopped"))
+                    self.assertFalse(win._hidden_afk_warned)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+    def test_hidden_warning_does_not_clobber_error_status_or_rollback(self) -> None:
+        import sys
+        from unittest.mock import PropertyMock
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QApplication
+        from app.engine import EngineState, StateChangedEvent
+        from app.ui import _HIDDEN_TARGET_WARNING_TEXT, AntiAfkWindow
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            win = AntiAfkWindow(config_path=Path(tmpdir) / "config.json")
+            win.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+            try:
+                fake_vis, _state = self._make_fake_vis(initial_hwnd=9300)
+                win._visibility_ctrl = fake_vis
+                win._get_current_target_info = lambda: None  # type: ignore[method-assign]
+
+                # Case 1: Engine enters ERROR while target is hidden -> must NOT clobber ERROR display
+                with (
+                    patch.object(type(win._engine), "is_running", new_callable=PropertyMock, return_value=False),
+                    patch.object(
+                        type(win._engine), "state", new_callable=PropertyMock, return_value=EngineState.ERROR
+                    ),
+                ):
+                    win._hidden_afk_warned = True
+                    win._handle_engine_event_ui(StateChangedEvent(EngineState.ERROR, "Input driver failed"))
+                    self.assertFalse(win._hidden_afk_warned)
+                    self.assertEqual(win.pill_label.text(), "Error")
+                    self.assertEqual(win.state_caption.text(), "Input driver failed")
+
+                    # Subsequent sync / poll calls must leave ERROR untouched
+                    win._sync_hidden_target_warning(restore_visual=True)
+                    win._poll_target_ram()
+                    self.assertEqual(win.pill_label.text(), "Error")
+                    self.assertEqual(win.state_caption.text(), "Input driver failed")
+                    self.assertNotEqual(win.state_caption.text(), _HIDDEN_TARGET_WARNING_TEXT)
+
+                # Case 2: Startup rollback while hidden -> ERROR caption preserved, no hidden warning logged
+                win._log_buffer.clear()
+                win._config.reconnect_enabled = True
+                win._config.reconnect_url = "https://www.roblox.com/games/123456"
+                win.reconnect_toggle.setChecked(True)
+                win.reconnect_url_edit.setText("https://www.roblox.com/games/123456")
+
+                running_flag = {"val": False}
+
+                def fake_start(_cfg):
+                    running_flag["val"] = True
+
+                def fake_stop(wait=False):
+                    running_flag["val"] = False
+
+                win._engine.start = fake_start  # type: ignore[method-assign]
+                win._engine.stop = fake_stop  # type: ignore[method-assign]
+                win._reconnect.start = lambda _rc: (False, "Reconnect init failed")  # type: ignore[method-assign]
+
+                with patch.object(
+                    type(win._engine),
+                    "is_running",
+                    new_callable=PropertyMock,
+                    side_effect=lambda: running_flag["val"],
+                ):
+                    win.toggle_running()
+
+                self.assertFalse(win._hidden_afk_warned)
+                self.assertEqual(win.pill_label.text(), "Error")
+                self.assertEqual(win.state_caption.text(), "Reconnect init failed")
+                self.assertEqual(self._count_hidden_warnings(win), 0)
+            finally:
+                win._shutdown_once()
+                qt_app.processEvents()
+
+
 if __name__ == "__main__":
     unittest.main()

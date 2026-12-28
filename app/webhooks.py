@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import json
 import queue
 import re
@@ -13,14 +14,20 @@ from typing import Any, Callable, Optional
 import urllib.error
 from urllib.parse import parse_qs, urlparse
 import urllib.request
+import uuid
 
 from app import __version__
+from app import win32_utils
 
 WEBHOOK_TIMEOUT_SEC = 5.0
 MAX_RETRY_AFTER_SEC = 30.0
 MAX_EMBED_TITLE_LEN = 256
 MAX_EMBED_DESC_LEN = 2000
 MAX_EMBED_TOTAL_LEN = 6000
+MAX_SNAPSHOT_WIDTH = 960
+MAX_SNAPSHOT_BYTES = 512 * 1024  # 512 KB strict ceiling well below Discord's limit
+SNAPSHOT_FILENAME = "heartbeat.jpg"
+SNAPSHOT_MIME_TYPE = "image/jpeg"
 
 _ALLOWED_HOSTS: frozenset[str] = frozenset(
     {
@@ -190,25 +197,172 @@ def _parse_retry_after(headers: Any) -> float:
         return 1.0
 
 
+def _default_is_window_visible(hwnd: int) -> bool:
+    if not win32_utils.IS_WINDOWS or win32_utils._user32 is None or not hwnd:
+        return False
+    try:
+        return bool(win32_utils._user32.IsWindowVisible(hwnd))
+    except Exception:
+        return False
+
+
+def compress_snapshot_in_memory(
+    image: Any,
+    *,
+    max_width: int = MAX_SNAPSHOT_WIDTH,
+    max_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> Optional[tuple[bytes, str, str]]:
+    """Validate, downscale, and JPEG-compress a PIL Image strictly in memory (zero disk writes).
+
+    Returns (jpeg_bytes, filename, content_type) or None if empty, solid-black, or over cap.
+    """
+    try:
+        from PIL import Image, ImageStat
+
+        rgb = image.convert("RGB")
+        if rgb.width <= 0 or rgb.height <= 0:
+            return None
+
+        # Reject solid-black / empty capture frames (common on protected/occluded surfaces)
+        extrema = ImageStat.Stat(rgb).extrema
+        if not extrema or all(hi <= 2 for (_lo, hi) in extrema):
+            return None
+
+        work = rgb
+        if work.width > max_width:
+            ratio = max_width / float(work.width)
+            new_h = max(1, int(round(work.height * ratio)))
+            work = work.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+        candidates = [work]
+        if work.width > 640:
+            candidates.append(None)  # lazy-build 640px fallback only if needed
+
+        for idx, target_img in enumerate(candidates):
+            if target_img is None:
+                ratio_sm = 640 / float(work.width)
+                target_img = work.resize(
+                    (640, max(1, int(round(work.height * ratio_sm)))),
+                    Image.Resampling.LANCZOS,
+                )
+            for quality in (82, 68, 52, 38):
+                buf = io.BytesIO()
+                target_img.save(buf, format="JPEG", quality=quality, optimize=True)
+                raw = buf.getvalue()
+                if 0 < len(raw) <= max_bytes:
+                    return raw, SNAPSHOT_FILENAME, SNAPSHOT_MIME_TYPE
+        return None
+    except Exception:
+        return None
+
+
+def capture_target_snapshot_bytes(
+    hwnd: Optional[int],
+    *,
+    is_hidden: bool = False,
+    get_rect_fn: Callable[[int], Optional[tuple[int, int, int, int]]] = win32_utils.get_client_rect_screen,
+    is_visible_fn: Callable[[int], bool] = _default_is_window_visible,
+    is_iconic_fn: Callable[[int], bool] = win32_utils._is_window_iconic,
+    grab_fn: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
+    max_width: int = MAX_SNAPSHOT_WIDTH,
+    max_bytes: int = MAX_SNAPSHOT_BYTES,
+) -> Optional[tuple[bytes, str, str]]:
+    """Capture strictly the target Roblox client rect in memory (never full desktop, never unhides/focuses).
+
+    Returns (jpeg_bytes, filename, content_type) or None so callers can fall back to text-only heartbeat.
+    """
+    if not hwnd or is_hidden:
+        return None
+    try:
+        if not is_visible_fn(int(hwnd)) or is_iconic_fn(int(hwnd)):
+            return None
+        rect = get_rect_fn(int(hwnd))
+        if rect is None:
+            return None
+        left, top, right, bottom = rect
+        if right <= left or bottom <= top:
+            return None
+
+        if grab_fn is not None:
+            raw_img = grab_fn((left, top, right, bottom))
+        else:
+            from PIL import ImageGrab
+
+            try:
+                raw_img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
+            except TypeError:
+                raw_img = ImageGrab.grab(bbox=(left, top, right, bottom))
+        if raw_img is None:
+            return None
+        return compress_snapshot_in_memory(raw_img, max_width=max_width, max_bytes=max_bytes)
+    except Exception:
+        return None
+
+
+def encode_multipart_webhook_body(
+    payload: dict[str, Any],
+    file_bytes: bytes,
+    filename: str = SNAPSHOT_FILENAME,
+    mime_type: str = SNAPSHOT_MIME_TYPE,
+    *,
+    boundary: Optional[str] = None,
+) -> tuple[bytes, str]:
+    """Encode Discord webhook payload_json + binary image attachment as multipart/form-data."""
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename) or SNAPSHOT_FILENAME
+    bnd = boundary or f"----AntiAFKBoundary{uuid.uuid4().hex}"
+    bnd_bytes = bnd.encode("ascii")
+
+    # Attach embed image reference pointing to attachment://<filename> without mutating caller dict
+    payload_copy = json.loads(json.dumps(payload))
+    embeds = payload_copy.get("embeds")
+    if isinstance(embeds, list) and embeds and isinstance(embeds[0], dict):
+        embeds[0]["image"] = {"url": f"attachment://{safe_name}"}
+    payload_bytes = json.dumps(payload_copy).encode("utf-8")
+
+    parts = [
+        b"--" + bnd_bytes + b"\r\n",
+        b'Content-Disposition: form-data; name="payload_json"\r\n',
+        b"Content-Type: application/json\r\n\r\n",
+        payload_bytes,
+        b"\r\n--" + bnd_bytes + b"\r\n",
+        f'Content-Disposition: form-data; name="files[0]"; filename="{safe_name}"\r\n'.encode("ascii"),
+        f"Content-Type: {mime_type}\r\n\r\n".encode("ascii"),
+        file_bytes,
+        b"\r\n--" + bnd_bytes + b"--\r\n",
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={bnd}"
+
+
 def post_webhook_payload(
     url: str,
     payload: dict[str, Any],
     *,
+    attachment: Optional[tuple[bytes, str, str]] = None,
     timeout: float = WEBHOOK_TIMEOUT_SEC,
     urlopen_fn: Any = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     stop_event: Optional[threading.Event] = None,
 ) -> tuple[bool, str]:
-    """Synchronously POST a Discord embed JSON payload; never exposes full URL in return message."""
+    """Synchronously POST a Discord embed JSON payload (with optional in-memory image attachment)."""
     if not is_valid_discord_webhook_url(url):
         return False, "Invalid Discord webhook URL (must be https://discord.com/api/webhooks/...)."
 
-    body = json.dumps(payload).encode("utf-8")
+    if attachment is not None:
+        file_bytes, filename, mime_type = attachment
+        if not file_bytes or len(file_bytes) > MAX_SNAPSHOT_BYTES:
+            return False, "Webhook snapshot attachment is empty or exceeds size limit."
+        body, content_type = encode_multipart_webhook_body(
+            payload, file_bytes, filename, mime_type
+        )
+    else:
+        body = json.dumps(payload).encode("utf-8")
+        content_type = "application/json"
+
     req = urllib.request.Request(
         url.strip(),
         data=body,
         headers={
-            "Content-Type": "application/json",
+            "Content-Type": content_type,
             "User-Agent": f"RobloxAntiAFK/{__version__}",
         },
         method="POST",
@@ -258,9 +412,16 @@ class WebhookNotifier:
     ) -> None:
         self._on_log = on_log
         self._urlopen = urlopen_fn
-        self._queue: queue.Queue[Optional[tuple[str, dict[str, Any], Optional[Callable[[bool, str], None]]]]] = (
-            queue.Queue(maxsize=32)
-        )
+        self._queue: queue.Queue[
+            Optional[
+                tuple[
+                    str,
+                    dict[str, Any],
+                    Optional[tuple[bytes, str, str]],
+                    Optional[Callable[[bool, str], None]],
+                ]
+            ]
+        ] = queue.Queue(maxsize=32)
         self._stop_event = threading.Event()
         self._lock = threading.Lock()
         self._worker: Optional[threading.Thread] = None
@@ -284,10 +445,11 @@ class WebhookNotifier:
             if item is None:
                 self._queue.task_done()
                 break
-            url, payload, callback = item
+            url, payload, attachment, callback = item
             ok, msg = post_webhook_payload(
                 url,
                 payload,
+                attachment=attachment,
                 urlopen_fn=self._urlopen,
                 stop_event=self._stop_event,
             )
@@ -311,9 +473,10 @@ class WebhookNotifier:
         description: str,
         *,
         fields: Optional[list[dict[str, Any]]] = None,
+        attachment: Optional[tuple[bytes, str, str]] = None,
         on_done: Optional[Callable[[bool, str], None]] = None,
     ) -> bool:
-        """Queue an embed asynchronously. Drops gracefully if queue is full or stopped."""
+        """Queue an embed (with optional in-memory image attachment) asynchronously."""
         if self._stop_event.is_set() or not is_valid_discord_webhook_url(url):
             if on_done is not None:
                 on_done(False, "Invalid Discord webhook URL.")
@@ -321,7 +484,7 @@ class WebhookNotifier:
         payload = build_embed_payload(category, title, description, fields=fields)
         self._ensure_worker()
         try:
-            self._queue.put_nowait((url.strip(), payload, on_done))
+            self._queue.put_nowait((url.strip(), payload, attachment, on_done))
             return True
         except queue.Full:
             if on_done is not None:

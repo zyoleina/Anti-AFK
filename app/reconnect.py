@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import importlib.util
 import os
 from pathlib import Path
 import re
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from app import win32_utils
@@ -227,6 +228,192 @@ def matches_disconnect_crop(hwnd: int, ref_path: Path, threshold: float = 14.0) 
         return False
 
 
+# ----------------------------------------------------------------------
+# Pluggable Smart Error-Code OCR Abstraction & Reconnect Policy Engine
+# ----------------------------------------------------------------------
+_ERROR_CODE_RE = re.compile(r"\berror\s*code\s*[:#-]?\s*(\d{3})\b", re.IGNORECASE)
+
+
+def parse_roblox_error_code(text: str) -> Optional[int]:
+    """Strictly parse a 3-digit Roblox disconnect error code from dialog OCR text."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    match = _ERROR_CODE_RE.search(text)
+    if match is None:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+@dataclass(frozen=True)
+class DisconnectPolicyDecision:
+    """Action decision derived from a parsed Roblox disconnect error code."""
+
+    code: int
+    action: str  # "relaunch" | "stop_reconnect" | "warn_idle_stop" | "pause_manual"
+    stop_monitor: bool
+    title: str
+    reason: str
+    message: str
+
+
+def evaluate_disconnect_code(
+    code: int,
+    *,
+    last_interval_sec: Optional[int] = None,
+) -> DisconnectPolicyDecision:
+    """Map a Roblox disconnect error code to its safe reconnect policy."""
+    if code in (277, 279):
+        reason = f"Roblox Error Code {code} (connection lost)"
+        return DisconnectPolicyDecision(
+            code=code,
+            action="relaunch",
+            stop_monitor=False,
+            title=f"Reconnect Triggered (Error {code})",
+            reason=reason,
+            message=f"Detected {reason} — triggering auto-reconnect.",
+        )
+    if code == 264:
+        return DisconnectPolicyDecision(
+            code=code,
+            action="stop_reconnect",
+            stop_monitor=True,
+            title="Auto-Reconnect Stopped (Error 264)",
+            reason="Error Code 264: Same account launched from another device",
+            message=(
+                "Error Code 264 detected (same account launched on another device) — "
+                "auto-reconnect stopped immediately to prevent a kick loop."
+            ),
+        )
+    if code == 278:
+        interval_note = (
+            f"last AFK interval: {last_interval_sec}s"
+            if last_interval_sec is not None
+            else "last AFK interval: unknown"
+        )
+        return DisconnectPolicyDecision(
+            code=code,
+            action="warn_idle_stop",
+            stop_monitor=True,
+            title="Idle Kick Detected (Error 278)",
+            reason=f"Error Code 278: Idle kick ({interval_note})",
+            message=(
+                f"Error Code 278 detected (20-min idle kick; {interval_note}) — "
+                "lower your AFK interval or check target focus. Auto-reconnect stopped instead of blind retry."
+            ),
+        )
+    if code == 267:
+        return DisconnectPolicyDecision(
+            code=code,
+            action="pause_manual",
+            stop_monitor=True,
+            title="Reconnect Paused — Kicked (Error 267)",
+            reason="Error Code 267: Kicked by experience",
+            message=(
+                "Error Code 267 detected (kicked by experience) — "
+                "auto-reconnect paused; manual review required."
+            ),
+        )
+    return DisconnectPolicyDecision(
+        code=code,
+        action="pause_manual",
+        stop_monitor=True,
+        title=f"Reconnect Paused (Error {code})",
+        reason=f"Error Code {code}: Unrecognized disconnect code",
+        message=(
+            f"Unrecognized Roblox Error Code {code} detected — "
+            "auto-reconnect paused for manual review."
+        ),
+    )
+
+
+class OcrBackend:
+    """Minimal pluggable OCR backend interface for disconnect dialog inspection."""
+
+    name: str = "base"
+
+    def is_available(self) -> bool:
+        return False
+
+    def extract_text(self, image: Any) -> str:
+        return ""
+
+
+class UnavailableOcrBackend(OcrBackend):
+    """Default zero-dependency backend when optional WinRT OCR bindings are not installed."""
+
+    name: str = "unavailable"
+
+
+def is_winrt_ocr_installed() -> bool:
+    """Read-only check whether optional winrt Windows.Media.Ocr packages are installed."""
+    try:
+        return bool(
+            importlib.util.find_spec("winrt")
+            and importlib.util.find_spec("winrt.windows.media.ocr")
+            and importlib.util.find_spec("winrt.windows.graphics.imaging")
+        )
+    except Exception:
+        return False
+
+
+def get_default_ocr_backend() -> OcrBackend:
+    """Return an available OCR backend, or UnavailableOcrBackend for clean crop fallback."""
+    # Optional WinRT packages are not bundled by default (install winrt-Windows.Media.Ocr +
+    # winrt-Windows.Graphics.Imaging + winrt-Windows.Storage.Streams for live WinRT OCR).
+    return UnavailableOcrBackend()
+
+
+def capture_disconnect_dialog_image(
+    hwnd: int,
+    *,
+    grab_fn: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
+) -> Any:
+    """Capture center disconnect-dialog region of target client rect strictly in memory."""
+    rect = win32_utils.get_client_rect_screen(hwnd)
+    if rect is None:
+        return None
+    try:
+        left, top, right, bottom = rect
+        w = right - left
+        h = bottom - top
+        if w <= 0 or h <= 0:
+            return None
+        cx0 = left + int(w * 0.25)
+        cy0 = top + int(h * 0.32)
+        cx1 = left + int(w * 0.75)
+        cy1 = top + int(h * 0.68)
+        bbox = (cx0, cy0, cx1, cy1)
+        if grab_fn is not None:
+            return grab_fn(bbox)
+        from PIL import ImageGrab
+
+        return ImageGrab.grab(bbox=bbox)
+    except Exception:
+        return None
+
+
+def detect_disconnect_error_code(
+    hwnd: int,
+    ocr_backend: Optional[OcrBackend],
+    *,
+    grab_fn: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
+) -> Optional[int]:
+    """Run pluggable OCR over target disconnect dialog and return parsed 3-digit error code."""
+    if ocr_backend is None or not ocr_backend.is_available():
+        return None
+    img = capture_disconnect_dialog_image(hwnd, grab_fn=grab_fn)
+    if img is None:
+        return None
+    try:
+        text = ocr_backend.extract_text(img)
+    except Exception:
+        return None
+    return parse_roblox_error_code(text)
+
+
 @dataclass(frozen=True)
 class ReconnectConfig:
     enabled: bool = False
@@ -236,6 +423,7 @@ class ReconnectConfig:
     target_title: str = "Roblox"
     use_crop_check: bool = False
     crop_path: Optional[Path] = None
+    detection_mode: str = "crop"
     max_retries: int = 3
     window_minutes: int = 15
     poll_interval_sec: float = 4.0
@@ -250,16 +438,26 @@ class ReconnectMonitor:
         *,
         on_log: Optional[Callable[[str], None]] = None,
         on_relaunch: Optional[Callable[[str], None]] = None,
+        on_policy_alert: Optional[Callable[[DisconnectPolicyDecision], None]] = None,
         find_window_fn: Callable[[str, str, str], Optional[win32_utils.WindowInfo]] = win32_utils.find_target_window,
         is_target_hidden_fn: Optional[Callable[[], bool]] = None,
         launcher_fn: Optional[Callable[[str], None]] = None,
+        ocr_backend: Optional[OcrBackend] = None,
+        last_interval_getter: Optional[Callable[[], Optional[int]]] = None,
+        dialog_grab_fn: Optional[Callable[[tuple[int, int, int, int]], Any]] = None,
+        crop_match_fn: Optional[Callable[[int, Path], bool]] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._on_log = on_log
         self._on_relaunch = on_relaunch
+        self._on_policy_alert = on_policy_alert
         self._find_window = find_window_fn
         self._is_target_hidden = is_target_hidden_fn
         self._launcher = launcher_fn or (lambda url: os.startfile(url))  # type: ignore[attr-defined]
+        self._ocr_backend: OcrBackend = ocr_backend if ocr_backend is not None else get_default_ocr_backend()
+        self._last_interval_getter = last_interval_getter
+        self._dialog_grab_fn = dialog_grab_fn
+        self._crop_match_fn = crop_match_fn or matches_disconnect_crop
         self._clock = clock
 
         self._lock = threading.Lock()
@@ -339,12 +537,50 @@ class ReconnectMonitor:
 
     def _watch_loop(self, cfg: ReconnectConfig) -> None:
         saw_target = False
+        effective_mode = cfg.detection_mode
+        if effective_mode == "ocr" and not self._ocr_backend.is_available():
+            effective_mode = "crop"
+            self._log(
+                "OCR disconnect reader unavailable (optional WinRT OCR packages not installed); "
+                "falling back to crop template detection."
+            )
+
         while not self._stop_event.is_set():
             win = self._find_window(cfg.target_mode, cfg.target_process, cfg.target_title)
             if win is not None:
                 saw_target = True
-                if cfg.use_crop_check and cfg.crop_path is not None:
-                    if matches_disconnect_crop(win.hwnd, cfg.crop_path):
+                if effective_mode == "ocr":
+                    code = detect_disconnect_error_code(
+                        win.hwnd,
+                        self._ocr_backend,
+                        grab_fn=self._dialog_grab_fn,
+                    )
+                    if code is not None:
+                        last_int = (
+                            self._last_interval_getter()
+                            if callable(self._last_interval_getter)
+                            else None
+                        )
+                        decision = evaluate_disconnect_code(code, last_interval_sec=last_int)
+                        if decision.action == "relaunch":
+                            ok, msg = self.attempt_relaunch(cfg.target_url, decision.reason)
+                            if not ok:
+                                self._log(msg)
+                                if not self._budget.can_retry():
+                                    break
+                            if self._stop_event.wait(timeout=cfg.cooldown_sec):
+                                break
+                        else:
+                            self._log(decision.message)
+                            if callable(self._on_policy_alert):
+                                try:
+                                    self._on_policy_alert(decision)
+                                except Exception:
+                                    pass
+                            if decision.stop_monitor:
+                                break
+                elif cfg.use_crop_check and cfg.crop_path is not None:
+                    if self._crop_match_fn(win.hwnd, cfg.crop_path):
                         ok, msg = self.attempt_relaunch(cfg.target_url, "disconnect banner detected")
                         if not ok:
                             self._log(msg)
